@@ -1,0 +1,1151 @@
+name: Reusable Rollback v2
+
+on:
+  workflow_call:
+    inputs:
+      app_dir:
+        description: "Base deployment directory on remote host (containing releases/ and current symlink)"
+        required: true
+        type: string
+      service_name:
+        description: "Primary systemd service name (or base name for <service_name>-blue / <service_name>-green)"
+        required: true
+        type: string
+      confirm:
+        description: "Operator confirmation input (must match expected_confirm or ROLLBACK-<SERVICE>)"
+        required: true
+        type: string
+      expected_confirm:
+        description: "Expected confirmation token (defaults to ROLLBACK-<SERVICE_UPPER>)"
+        required: false
+        type: string
+        default: ""
+      target_release:
+        description: "Target release directory name under <app_dir>/releases/ (empty automatically picks the most recent non-active release)"
+        required: false
+        type: string
+        default: ""
+      deploy_strategy:
+        description: "Deployment strategy matching the service: release-symlink or blue-green"
+        required: false
+        type: string
+        default: "release-symlink"
+      environment:
+        description: "Environment identifier shown in receipts (e.g. production, staging)"
+        required: false
+        type: string
+        default: "production"
+      concurrency_group:
+        description: "Optional concurrency group override (shares default deploy group; cancel-in-progress is always false)"
+        required: false
+        type: string
+        default: ""
+      summary_subject:
+        description: "Human-readable service label shown in rollback receipt"
+        required: false
+        type: string
+        default: ""
+      public_url:
+        description: "Optional public URL shown in rollback receipt"
+        required: false
+        type: string
+        default: ""
+      health_url:
+        description: "Local HTTP health check URL (required for release-symlink mode)"
+        required: false
+        type: string
+        default: ""
+      health_path:
+        description: "Local HTTP health path polled on target slot port in blue-green mode"
+        required: false
+        type: string
+        default: "/"
+      public_health_url:
+        description: "Optional external public HTTPS health URL verified from the runner after rollback"
+        required: false
+        type: string
+        default: ""
+      public_health_timeout_seconds:
+        description: "Maximum seconds to poll public_health_url"
+        required: false
+        type: number
+        default: 20
+      health_initial_delay_seconds:
+        description: "Seconds to wait after restart before polling health endpoint"
+        required: false
+        type: number
+        default: 2
+      health_timeout_seconds:
+        description: "Maximum seconds to poll local health endpoint"
+        required: false
+        type: number
+        default: 30
+      health_interval_seconds:
+        description: "Polling interval in seconds for local health endpoint"
+        required: false
+        type: number
+        default: 2
+      health_expected_status:
+        description: "Expected HTTP status code for local and public health checks"
+        required: false
+        type: number
+        default: 200
+      health_check_command:
+        description: "Optional custom remote verification command run after local HTTP health check passes"
+        required: false
+        type: string
+        default: ""
+      blue_service_name:
+        description: "Blue slot systemd service name (blue-green mode; defaults to <service_name>-blue)"
+        required: false
+        type: string
+        default: ""
+      green_service_name:
+        description: "Green slot systemd service name (blue-green mode; defaults to <service_name>-green)"
+        required: false
+        type: string
+        default: ""
+      blue_port:
+        description: "Local TCP port bound by the blue slot (blue-green mode)"
+        required: false
+        type: number
+        default: 3001
+      green_port:
+        description: "Local TCP port bound by the green slot (blue-green mode)"
+        required: false
+        type: number
+        default: 3002
+      upstream_config_path:
+        description: "Optional Nginx upstream include file updated during blue-green rollback"
+        required: false
+        type: string
+        default: ""
+      upstream_name:
+        description: "Optional Nginx upstream block name"
+        required: false
+        type: string
+        default: ""
+      reload_nginx:
+        description: "Run 'nginx -t && systemctl reload nginx' after updating upstream_config_path"
+        required: false
+        type: boolean
+        default: true
+      switch_command:
+        description: "Optional custom traffic switch hook executed under host lock in blue-green mode"
+        required: false
+        type: string
+        default: ""
+      drain_seconds:
+        description: "Seconds to wait after blue-green rollback switch before optionally stopping old slot"
+        required: false
+        type: number
+        default: 5
+      stop_previous_slot:
+        description: "Whether to stop the replaced slot after blue-green rollback verification passes"
+        required: false
+        type: boolean
+        default: false
+      deploy_user:
+        description: "SSH user on the target host (non-root recommended)"
+        required: false
+        type: string
+        default: "deploy"
+      ssh_port:
+        description: "SSH port on the target host"
+        required: false
+        type: number
+        default: 22
+      use_sudo_systemctl:
+        description: "Prefix systemctl/nginx calls with 'sudo -n' when deploy_user is not root"
+        required: false
+        type: boolean
+        default: true
+      extra_services:
+        description: "Comma-separated extra systemd services to restart under host lock"
+        required: false
+        type: string
+        default: ""
+      post_rollback_script:
+        description: "Optional remote shell script run under host lock after rollback verification passes"
+        required: false
+        type: string
+        default: ""
+      host_lock_path:
+        description: "Optional remote flock file path to serialize host-level critical sections (disabled when empty)"
+        required: false
+        type: string
+        default: ""
+      host_lock_wait_seconds:
+        description: "Maximum seconds to wait for host_lock_path before failing closed"
+        required: false
+        type: number
+        default: 300
+      workflows_repository:
+        description: "Public workflows repository providing scripts/deploy helper scripts"
+        required: false
+        type: string
+        default: "liuxiaotong/knowlyr-workflows"
+      workflows_ref:
+        description: "Git tag or commit SHA in workflows_repository for fetching report/notify scripts"
+        required: false
+        type: string
+        default: "v2.0.0"
+      notify_feishu:
+        description: "Send rollback receipt card to Feishu"
+        required: false
+        type: boolean
+        default: false
+      notify_dm:
+        description: "Send rollback receipt card to internal DM channel (optional)"
+        required: false
+        type: boolean
+        default: false
+      notify_feishu_config_path:
+        description: "Optional remote feishu.yaml path when delivering Feishu Open API notifications via SSH"
+        required: false
+        type: string
+        default: ""
+      notify_feishu_bot_id:
+        description: "Optional bot_id loaded from notify_feishu_config_path"
+        required: false
+        type: string
+        default: ""
+      notify_dm_env_path:
+        description: "Optional remote .env path for SSH-based internal DM notification delivery"
+        required: false
+        type: string
+        default: ""
+      notify_dm_url:
+        description: "Optional internal DM API base URL"
+        required: false
+        type: string
+        default: ""
+      notify_dm_sender_id:
+        description: "Optional internal DM sender user_id"
+        required: false
+        type: string
+        default: ""
+      notify_dm_recipient_id:
+        description: "Optional internal DM recipient user_id"
+        required: false
+        type: string
+        default: ""
+    secrets:
+      SSH_KEY:
+        required: true
+      SSH_HOST:
+        required: true
+      SSH_KNOWN_HOSTS:
+        required: true
+      FEISHU_WEBHOOK_URL:
+        required: false
+      FEISHU_WEBHOOK_SECRET:
+        required: false
+      FEISHU_APP_ID:
+        required: false
+      FEISHU_APP_SECRET:
+        required: false
+      FEISHU_RECEIVE_ID:
+        required: false
+      DM_INTERNAL_TOKEN:
+        required: false
+    outputs:
+      rolled_back_from:
+        description: "Release identifier active before rollback"
+        value: ${{ jobs.rollback.outputs.rolled_back_from }}
+      rolled_back_to:
+        description: "Release identifier activated by rollback"
+        value: ${{ jobs.rollback.outputs.rolled_back_to }}
+      rollback_status:
+        description: "Final rollback status (success or failure)"
+        value: ${{ jobs.rollback.outputs.rollback_status }}
+
+permissions:
+  contents: read
+
+jobs:
+  rollback:
+    runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ inputs.concurrency_group || format('deploy-{0}-{1}-{2}', inputs.environment, github.repository, inputs.service_name) }}
+      cancel-in-progress: false
+    outputs:
+      rolled_back_from: ${{ steps.resolve.outputs.rolled_back_from }}
+      rolled_back_to: ${{ steps.resolve.outputs.rolled_back_to }}
+      rollback_status: ${{ steps.finalize.outputs.rollback_status }}
+    steps:
+      - name: Validate rollback confirmation and inputs
+        env:
+          CONFIRM_VALUE: ${{ inputs.confirm }}
+          EXPECTED_CONFIRM_VALUE: ${{ inputs.expected_confirm }}
+          SERVICE_NAME_VALUE: ${{ inputs.service_name }}
+          TARGET_RELEASE_VALUE: ${{ inputs.target_release }}
+          STRATEGY_VALUE: ${{ inputs.deploy_strategy }}
+          HEALTH_URL_VALUE: ${{ inputs.health_url }}
+          ENVIRONMENT_VALUE: ${{ inputs.environment }}
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          STARTED_AT="$(date -u +%s)"
+          {
+            echo "DEPLOY_STARTED_AT=$STARTED_AT"
+            echo "DEPLOY_ENVIRONMENT=$ENVIRONMENT_VALUE"
+            echo "DEPLOY_MODE=rollback-${STRATEGY_VALUE}"
+            echo "DEPLOY_PHASE=rollback_switch"
+            echo "ROLLBACK_ATTEMPTED=true"
+            echo "ROLLBACK_RESULT=failed"
+            echo "DEPLOY_EFFECTIVE_HEALTH_URL=$HEALTH_URL_VALUE"
+          } >> "$GITHUB_ENV"
+
+          case "$STRATEGY_VALUE" in
+            release-symlink|blue-green) ;;
+            *)
+              echo "::error::deploy_strategy must be 'release-symlink' or 'blue-green' (got: $STRATEGY_VALUE)"
+              exit 1
+              ;;
+          esac
+          if [ "$STRATEGY_VALUE" = "release-symlink" ] && [ -z "$HEALTH_URL_VALUE" ]; then
+            echo "::error::health_url is required when deploy_strategy is release-symlink"
+            exit 1
+          fi
+
+          SVC_BASE="${SERVICE_NAME_VALUE%.service}"
+          DEFAULT_CONFIRM="ROLLBACK-$(printf '%s' "$SVC_BASE" | tr '[:lower:].@ ' '[:upper:]---' | tr -cd 'A-Z0-9_-')"
+          EXPECTED="${EXPECTED_CONFIRM_VALUE:-$DEFAULT_CONFIRM}"
+          if [ "$CONFIRM_VALUE" != "$EXPECTED" ]; then
+            echo "::error::Rollback confirmation mismatch. Expected '${EXPECTED}', got '${CONFIRM_VALUE}'"
+            exit 1
+          fi
+
+          if [ -n "$TARGET_RELEASE_VALUE" ]; then
+            if [ "$TARGET_RELEASE_VALUE" = "." ] || [ "$TARGET_RELEASE_VALUE" = ".." ] || ! printf '%s' "$TARGET_RELEASE_VALUE" | grep -Eq '^[A-Za-z0-9._-]+$'; then
+              echo "::error::Invalid target_release name (must match ^[A-Za-z0-9._-]+$): $TARGET_RELEASE_VALUE"
+              exit 1
+            fi
+          fi
+          echo "Rollback confirmation verified (${EXPECTED})"
+
+      - name: Setup pinned SSH
+        env:
+          SSH_KEY_VALUE: ${{ secrets.SSH_KEY }}
+          SSH_HOST_VALUE: ${{ secrets.SSH_HOST }}
+          SSH_KNOWN_HOSTS_VALUE: ${{ secrets.SSH_KNOWN_HOSTS }}
+          DEPLOY_USER_VALUE: ${{ inputs.deploy_user }}
+          SSH_PORT_VALUE: ${{ inputs.ssh_port }}
+        run: |
+          set -euo pipefail
+          echo "DEPLOY_PHASE=setup_ssh" >> "$GITHUB_ENV"
+          if [ -z "$SSH_KEY_VALUE" ]; then
+            echo "::error::Missing required secret SSH_KEY"
+            exit 1
+          fi
+          if [ -z "$SSH_HOST_VALUE" ]; then
+            echo "::error::Missing required secret SSH_HOST"
+            exit 1
+          fi
+          if [ -z "$SSH_KNOWN_HOSTS_VALUE" ]; then
+            echo "::error::Missing required secret SSH_KNOWN_HOSTS (pinned host keys are mandatory in v2)"
+            exit 1
+          fi
+          if [ -z "$DEPLOY_USER_VALUE" ]; then
+            echo "::error::deploy_user must not be empty"
+            exit 1
+          fi
+          case "$SSH_PORT_VALUE" in
+            ''|*[!0-9]*)
+              echo "::error::ssh_port must be a positive integer"
+              exit 1
+              ;;
+          esac
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$SSH_KEY_VALUE" > ~/.ssh/key.pem
+          chmod 600 ~/.ssh/key.pem
+          printf '%s\n' "$SSH_KNOWN_HOSTS_VALUE" > ~/.ssh/known_hosts
+          chmod 644 ~/.ssh/known_hosts
+          if ! grep -Eq '^[[:space:]]*[^#[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+[^[:space:]]+' ~/.ssh/known_hosts; then
+            echo "::error::SSH_KNOWN_HOSTS does not contain any valid host key entries"
+            exit 1
+          fi
+
+      - name: Resolve current and target release
+        id: resolve
+        env:
+          SSH_HOST_VALUE: ${{ secrets.SSH_HOST }}
+          DEPLOY_USER_VALUE: ${{ inputs.deploy_user }}
+          SSH_PORT_VALUE: ${{ inputs.ssh_port }}
+          APP_DIR_VALUE: ${{ inputs.app_dir }}
+          TARGET_RELEASE_VALUE: ${{ inputs.target_release }}
+          STRATEGY_VALUE: ${{ inputs.deploy_strategy }}
+          SERVICE_NAME_VALUE: ${{ inputs.service_name }}
+          BLUE_SERVICE_VALUE: ${{ inputs.blue_service_name }}
+          GREEN_SERVICE_VALUE: ${{ inputs.green_service_name }}
+          BLUE_PORT_VALUE: ${{ inputs.blue_port }}
+          GREEN_PORT_VALUE: ${{ inputs.green_port }}
+          HEALTH_PATH_VALUE: ${{ inputs.health_path }}
+          HEALTH_URL_VALUE: ${{ inputs.health_url }}
+        run: |
+          set -euo pipefail
+          echo "DEPLOY_PHASE=rollback_switch" >> "$GITHUB_ENV"
+          SVC_BASE="${SERVICE_NAME_VALUE%.service}"
+          BLUE_SVC="${BLUE_SERVICE_VALUE:-${SVC_BASE}-blue}"
+          GREEN_SVC="${GREEN_SERVICE_VALUE:-${SVC_BASE}-green}"
+          printf -v q_app '%q' "$APP_DIR_VALUE"
+          printf -v q_target '%q' "$TARGET_RELEASE_VALUE"
+          printf -v q_strat '%q' "$STRATEGY_VALUE"
+          printf -v q_blue_svc '%q' "$BLUE_SVC"
+          printf -v q_green_svc '%q' "$GREEN_SVC"
+          printf -v q_blue_port '%q' "$BLUE_PORT_VALUE"
+          printf -v q_green_port '%q' "$GREEN_PORT_VALUE"
+          SSH_OPTS=(-i ~/.ssh/key.pem -p "$SSH_PORT_VALUE" -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15)
+          OUT="$(ssh "${SSH_OPTS[@]}" "${DEPLOY_USER_VALUE}@${SSH_HOST_VALUE}" \
+            "APP_DIR=$q_app TARGET_RELEASE=$q_target DEPLOY_STRATEGY=$q_strat BLUE_SVC=$q_blue_svc GREEN_SVC=$q_green_svc BLUE_PORT=$q_blue_port GREEN_PORT=$q_green_port bash -s" <<'REMOTE'
+            set -euo pipefail
+            RELEASES_DIR="${APP_DIR}/releases"
+            if [ ! -d "$RELEASES_DIR" ]; then
+              echo "ERROR: releases directory does not exist: $RELEASES_DIR" >&2
+              exit 1
+            fi
+            CURRENT_RELEASE=""
+            if [ -L "${APP_DIR}/current" ]; then
+              CUR_TARGET="$(readlink -f "${APP_DIR}/current" || true)"
+              if [ -n "$CUR_TARGET" ] && [ -d "$CUR_TARGET" ]; then
+                CURRENT_RELEASE="$(basename "$CUR_TARGET")"
+              fi
+            fi
+
+            RESOLVED_TARGET=""
+            if [ -n "$TARGET_RELEASE" ]; then
+              if [ "$TARGET_RELEASE" = "." ] || [ "$TARGET_RELEASE" = ".." ] || ! printf '%s' "$TARGET_RELEASE" | grep -Eq '^[A-Za-z0-9._-]+$'; then
+                echo "ERROR: invalid target_release: $TARGET_RELEASE" >&2
+                exit 1
+              fi
+              if [ ! -d "${RELEASES_DIR}/${TARGET_RELEASE}" ]; then
+                echo "ERROR: requested release not found: ${RELEASES_DIR}/${TARGET_RELEASE}" >&2
+                echo "Available releases:" >&2
+                ls -1t "$RELEASES_DIR" >&2 || true
+                exit 1
+              fi
+              RESOLVED_TARGET="$TARGET_RELEASE"
+            else
+              while IFS= read -r rel; do
+                [ -z "$rel" ] && continue
+                [ -d "${RELEASES_DIR}/${rel}" ] || continue
+                if [ "$rel" != "$CURRENT_RELEASE" ]; then
+                  RESOLVED_TARGET="$rel"
+                  break
+                fi
+              done < <(ls -1t "$RELEASES_DIR")
+              if [ -z "$RESOLVED_TARGET" ]; then
+                echo "ERROR: no previous release available in ${RELEASES_DIR} (current=${CURRENT_RELEASE:-none})" >&2
+                exit 2
+              fi
+            fi
+
+            PREV_SLOT=""
+            TARGET_SLOT=""
+            TARGET_PORT=""
+            PREV_PORT=""
+            TARGET_SVC=""
+            PREV_SVC=""
+            if [ "$DEPLOY_STRATEGY" = "blue-green" ]; then
+              if [ -f "${APP_DIR}/active_slot" ]; then
+                PREV_SLOT="$(tr -d '[:space:]' < "${APP_DIR}/active_slot")"
+              fi
+              if [ "$PREV_SLOT" = "blue" ]; then
+                TARGET_SLOT="green"
+                TARGET_PORT="$GREEN_PORT"
+                PREV_PORT="$BLUE_PORT"
+                TARGET_SVC="$GREEN_SVC"
+                PREV_SVC="$BLUE_SVC"
+              elif [ "$PREV_SLOT" = "green" ]; then
+                TARGET_SLOT="blue"
+                TARGET_PORT="$BLUE_PORT"
+                PREV_PORT="$GREEN_PORT"
+                TARGET_SVC="$BLUE_SVC"
+                PREV_SVC="$GREEN_SVC"
+              else
+                PREV_SLOT=""
+                TARGET_SLOT="blue"
+                TARGET_PORT="$BLUE_PORT"
+                PREV_PORT=""
+                TARGET_SVC="$BLUE_SVC"
+                PREV_SVC=""
+              fi
+            fi
+
+            printf 'CURRENT_RELEASE=%s\n' "$CURRENT_RELEASE"
+            printf 'RESOLVED_TARGET=%s\n' "$RESOLVED_TARGET"
+            printf 'PREVIOUS_SLOT=%s\n' "$PREV_SLOT"
+            printf 'TARGET_SLOT=%s\n' "$TARGET_SLOT"
+            printf 'TARGET_PORT=%s\n' "$TARGET_PORT"
+            printf 'PREVIOUS_PORT=%s\n' "$PREV_PORT"
+            printf 'TARGET_SERVICE=%s\n' "$TARGET_SVC"
+            printf 'PREVIOUS_SERVICE=%s\n' "$PREV_SVC"
+          REMOTE
+          )"
+
+          CURRENT_RELEASE="$(printf '%s\n' "$OUT" | sed -n 's/^CURRENT_RELEASE=//p' | head -n 1)"
+          RESOLVED_TARGET="$(printf '%s\n' "$OUT" | sed -n 's/^RESOLVED_TARGET=//p' | head -n 1)"
+          PREV_SLOT="$(printf '%s\n' "$OUT" | sed -n 's/^PREVIOUS_SLOT=//p' | head -n 1)"
+          TARGET_SLOT="$(printf '%s\n' "$OUT" | sed -n 's/^TARGET_SLOT=//p' | head -n 1)"
+          TARGET_PORT="$(printf '%s\n' "$OUT" | sed -n 's/^TARGET_PORT=//p' | head -n 1)"
+          PREV_PORT="$(printf '%s\n' "$OUT" | sed -n 's/^PREVIOUS_PORT=//p' | head -n 1)"
+          TARGET_SVC="$(printf '%s\n' "$OUT" | sed -n 's/^TARGET_SERVICE=//p' | head -n 1)"
+          PREV_SVC="$(printf '%s\n' "$OUT" | sed -n 's/^PREVIOUS_SERVICE=//p' | head -n 1)"
+
+          EFFECTIVE_HEALTH="$HEALTH_URL_VALUE"
+          if [ "$STRATEGY_VALUE" = "blue-green" ]; then
+            NORM_PATH="/${HEALTH_PATH_VALUE#/}"
+            EFFECTIVE_HEALTH="http://127.0.0.1:${TARGET_PORT}${NORM_PATH}"
+          fi
+
+          {
+            echo "DEPLOY_RELEASE_ID=$RESOLVED_TARGET"
+            echo "DEPLOY_PREVIOUS_RELEASE=$CURRENT_RELEASE"
+            echo "DEPLOY_TARGET_SLOT=$TARGET_SLOT"
+            echo "DEPLOY_PREVIOUS_SLOT=$PREV_SLOT"
+            echo "DEPLOY_TARGET_PORT=$TARGET_PORT"
+            echo "DEPLOY_PREVIOUS_PORT=$PREV_PORT"
+            echo "DEPLOY_TARGET_SERVICE=$TARGET_SVC"
+            echo "DEPLOY_PREVIOUS_SERVICE=$PREV_SVC"
+            echo "DEPLOY_EFFECTIVE_HEALTH_URL=$EFFECTIVE_HEALTH"
+            echo "DEPLOY_RELEASE_NOTE=回滚至历史版本 ${RESOLVED_TARGET}（原线上版本：${CURRENT_RELEASE:-unknown}）"
+          } >> "$GITHUB_ENV"
+
+          echo "rolled_back_from=$CURRENT_RELEASE" >> "$GITHUB_OUTPUT"
+          echo "rolled_back_to=$RESOLVED_TARGET" >> "$GITHUB_OUTPUT"
+          echo "Rolling back from ${CURRENT_RELEASE:-none} -> ${RESOLVED_TARGET}"
+
+      - name: Execute rollback and verify
+        env:
+          SSH_HOST_VALUE: ${{ secrets.SSH_HOST }}
+          DEPLOY_USER_VALUE: ${{ inputs.deploy_user }}
+          SSH_PORT_VALUE: ${{ inputs.ssh_port }}
+          USE_SUDO_SYSTEMCTL_VALUE: ${{ inputs.use_sudo_systemctl }}
+          APP_DIR_VALUE: ${{ inputs.app_dir }}
+          STRATEGY_VALUE: ${{ inputs.deploy_strategy }}
+          SERVICE_NAME_VALUE: ${{ inputs.service_name }}
+          EXTRA_SERVICES_VALUE: ${{ inputs.extra_services }}
+          UPSTREAM_CONFIG_PATH_VALUE: ${{ inputs.upstream_config_path }}
+          UPSTREAM_NAME_VALUE: ${{ inputs.upstream_name }}
+          RELOAD_NGINX_VALUE: ${{ inputs.reload_nginx }}
+          SWITCH_COMMAND_VALUE: ${{ inputs.switch_command }}
+          DRAIN_SECONDS_VALUE: ${{ inputs.drain_seconds }}
+          STOP_PREVIOUS_SLOT_VALUE: ${{ inputs.stop_previous_slot }}
+          HEALTH_INITIAL_DELAY_VALUE: ${{ inputs.health_initial_delay_seconds }}
+          HEALTH_TIMEOUT_VALUE: ${{ inputs.health_timeout_seconds }}
+          HEALTH_INTERVAL_VALUE: ${{ inputs.health_interval_seconds }}
+          HEALTH_EXPECTED_STATUS_VALUE: ${{ inputs.health_expected_status }}
+          HEALTH_CHECK_COMMAND_VALUE: ${{ inputs.health_check_command }}
+          PUBLIC_HEALTH_URL_VALUE: ${{ inputs.public_health_url }}
+          PUBLIC_HEALTH_TIMEOUT_VALUE: ${{ inputs.public_health_timeout_seconds }}
+          HOST_LOCK_PATH: ${{ inputs.host_lock_path }}
+          HOST_LOCK_WAIT_SECONDS: ${{ inputs.host_lock_wait_seconds }}
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          SSH_OPTS=(-i ~/.ssh/key.pem -p "$SSH_PORT_VALUE" -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15)
+          LOCK_OWNER="${GITHUB_REPOSITORY##*/}@${GITHUB_SHA:0:7}#run-${GITHUB_RUN_ID:-manual}:manual-rollback"
+
+          poll_local() {
+            local check_service="$1"
+            local check_url="$2"
+            printf -v q_url '%q' "$check_url"
+            printf -v q_svc '%q' "$check_service"
+            printf -v q_delay '%q' "$HEALTH_INITIAL_DELAY_VALUE"
+            printf -v q_timeout '%q' "$HEALTH_TIMEOUT_VALUE"
+            printf -v q_interval '%q' "$HEALTH_INTERVAL_VALUE"
+            printf -v q_expect '%q' "$HEALTH_EXPECTED_STATUS_VALUE"
+            printf -v q_sudo '%q' "$USE_SUDO_SYSTEMCTL_VALUE"
+            ssh "${SSH_OPTS[@]}" "${DEPLOY_USER_VALUE}@${SSH_HOST_VALUE}" \
+              "HEALTH_URL=$q_url SERVICE_NAME=$q_svc INITIAL_DELAY=$q_delay TIMEOUT_SECS=$q_timeout INTERVAL_SECS=$q_interval EXPECTED_STATUS=$q_expect USE_SUDO_SYSTEMCTL=$q_sudo bash -s" <<'REMOTE'
+              set -euo pipefail
+              SYSTEMCTL=(systemctl)
+              if [ "$(id -u)" -ne 0 ] && [ "${USE_SUDO_SYSTEMCTL:-true}" = "true" ]; then
+                SYSTEMCTL=(sudo -n systemctl)
+              fi
+              sleep "${INITIAL_DELAY:-2}"
+              DEADLINE=$(( $(date +%s) + ${TIMEOUT_SECS:-30} ))
+              LAST_STATUS="000"
+              while true; do
+                LAST_STATUS="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 5 "$HEALTH_URL" || echo '000')"
+                ACTIVE="$("${SYSTEMCTL[@]}" is-active "$SERVICE_NAME" 2>/dev/null || echo 'inactive')"
+                if [ "$ACTIVE" = "active" ] && [ "$LAST_STATUS" = "$EXPECTED_STATUS" ]; then
+                  echo "LOCAL_HEALTH_STATUS=${LAST_STATUS}"
+                  exit 0
+                fi
+                if [ "$EXPECTED_STATUS" = "200" ] && [ "$ACTIVE" = "active" ]; then
+                  case "$LAST_STATUS" in
+                    401|403|404)
+                      echo "LOCAL_HEALTH_STATUS=${LAST_STATUS}"
+                      exit 1
+                      ;;
+                  esac
+                fi
+                if [ "$(date +%s)" -ge "$DEADLINE" ]; then
+                  echo "LOCAL_HEALTH_STATUS=${LAST_STATUS}"
+                  exit 1
+                fi
+                sleep "${INTERVAL_SECS:-2}"
+              done
+          REMOTE
+          }
+
+          LOCAL_STATUS="unknown"
+          PUBLIC_STATUS="skipped"
+          CHECK_FAILED=0
+
+          if [ "$STRATEGY_VALUE" = "blue-green" ]; then
+            printf -v q_app '%q' "$APP_DIR_VALUE"
+            printf -v q_rel '%q' "$DEPLOY_RELEASE_ID"
+            printf -v q_slot '%q' "$DEPLOY_TARGET_SLOT"
+            printf -v q_svc '%q' "$DEPLOY_TARGET_SERVICE"
+            printf -v q_sudo '%q' "$USE_SUDO_SYSTEMCTL_VALUE"
+            ssh "${SSH_OPTS[@]}" "${DEPLOY_USER_VALUE}@${SSH_HOST_VALUE}" \
+              "APP_DIR=$q_app RELEASE_ID=$q_rel TARGET_SLOT=$q_slot TARGET_SERVICE=$q_svc USE_SUDO_SYSTEMCTL=$q_sudo bash -s" <<'REMOTE'
+              set -euo pipefail
+              SYSTEMCTL=(systemctl)
+              if [ "$(id -u)" -ne 0 ] && [ "${USE_SUDO_SYSTEMCTL:-true}" = "true" ]; then
+                SYSTEMCTL=(sudo -n systemctl)
+              fi
+              mkdir -p "${APP_DIR}/slots"
+              TARGET_DIR="${APP_DIR}/releases/${RELEASE_ID}"
+              TMP_LINK="${APP_DIR}/slots/.${TARGET_SLOT}.rollback.$$"
+              ln -sfn "$TARGET_DIR" "$TMP_LINK"
+              if command -v python3 >/dev/null 2>&1; then
+                python3 -c 'import os, sys; os.replace(sys.argv[1], sys.argv[2])' "$TMP_LINK" "${APP_DIR}/slots/${TARGET_SLOT}"
+              else
+                mv -Tf "$TMP_LINK" "${APP_DIR}/slots/${TARGET_SLOT}"
+              fi
+              "${SYSTEMCTL[@]}" restart "$TARGET_SERVICE"
+          REMOTE
+
+            echo "DEPLOY_PHASE=rollback_verify" >> "$GITHUB_ENV"
+            if LOCAL_OUT="$(poll_local "$DEPLOY_TARGET_SERVICE" "$DEPLOY_EFFECTIVE_HEALTH_URL" 2>&1)"; then
+              LOCAL_STATUS="$(printf '%s\n' "$LOCAL_OUT" | sed -n 's/^LOCAL_HEALTH_STATUS=//p' | tail -n 1)"
+            else
+              CHECK_FAILED=1
+              LOCAL_STATUS="$(printf '%s\n' "$LOCAL_OUT" | sed -n 's/^LOCAL_HEALTH_STATUS=//p' | tail -n 1)"
+              printf '%s\n' "$LOCAL_OUT" | tail -n 40 > artifacts/error-excerpt.txt
+            fi
+
+            if [ "$CHECK_FAILED" -eq 0 ]; then
+              printf -v q_lock '%q' "$HOST_LOCK_PATH"
+              printf -v q_wait '%q' "$HOST_LOCK_WAIT_SECONDS"
+              printf -v q_owner '%q' "$LOCK_OWNER"
+              printf -v q_app '%q' "$APP_DIR_VALUE"
+              printf -v q_rel '%q' "$DEPLOY_RELEASE_ID"
+              printf -v q_slot '%q' "$DEPLOY_TARGET_SLOT"
+              printf -v q_port '%q' "$DEPLOY_TARGET_PORT"
+              printf -v q_pslot '%q' "${DEPLOY_PREVIOUS_SLOT:-}"
+              printf -v q_pport '%q' "${DEPLOY_PREVIOUS_PORT:-}"
+              printf -v q_upath '%q' "$UPSTREAM_CONFIG_PATH_VALUE"
+              printf -v q_uname '%q' "$UPSTREAM_NAME_VALUE"
+              printf -v q_reload '%q' "$RELOAD_NGINX_VALUE"
+              printf -v q_swcmd '%q' "$SWITCH_COMMAND_VALUE"
+              printf -v q_extra '%q' "$EXTRA_SERVICES_VALUE"
+              printf -v q_sudo '%q' "$USE_SUDO_SYSTEMCTL_VALUE"
+              ssh "${SSH_OPTS[@]}" "${DEPLOY_USER_VALUE}@${SSH_HOST_VALUE}" \
+                "HOST_LOCK_PATH=$q_lock HOST_LOCK_WAIT_SECONDS=$q_wait HOST_LOCK_OWNER=$q_owner APP_DIR=$q_app RELEASE_ID=$q_rel ACTIVE_SLOT=$q_slot ACTIVE_PORT=$q_port PREVIOUS_SLOT=$q_pslot PREVIOUS_PORT=$q_pport UPSTREAM_CONFIG_PATH=$q_upath UPSTREAM_NAME=$q_uname RELOAD_NGINX=$q_reload SWITCH_COMMAND=$q_swcmd EXTRA_SERVICES=$q_extra USE_SUDO_SYSTEMCTL=$q_sudo bash -s" <<'REMOTE'
+                set -euo pipefail
+                if [ -n "${HOST_LOCK_PATH:-}" ]; then
+                  case "$HOST_LOCK_PATH" in
+                    *.lock) HOST_LOCK_META="${HOST_LOCK_PATH%.lock}.meta" ;;
+                    *) HOST_LOCK_META="${HOST_LOCK_PATH}.meta" ;;
+                  esac
+                  WAIT_SECS="${HOST_LOCK_WAIT_SECONDS:-300}"
+                  case "$WAIT_SECS" in
+                    ''|*[!0-9]*)
+                      echo "[host-lock] ERROR: host_lock_wait_seconds must be a non-negative integer (got: $WAIT_SECS)" >&2
+                      exit 2
+                      ;;
+                  esac
+                  mkdir -p "$(dirname "$HOST_LOCK_PATH")"
+                  exec 8>"$HOST_LOCK_PATH"
+                  if ! flock -w "$WAIT_SECS" 8; then
+                    echo "[host-lock] ERROR: timed out after ${WAIT_SECS}s waiting for ${HOST_LOCK_PATH}" >&2
+                    if [ -r "$HOST_LOCK_META" ]; then
+                      echo "[host-lock] current lock holder:" >&2
+                      cat "$HOST_LOCK_META" >&2 || true
+                    fi
+                    exit 1
+                  fi
+                  trap 'rm -f "$HOST_LOCK_META"' EXIT
+                  printf 'owner=%s\npid=%s\nacquired_at=%s\n' \
+                    "${HOST_LOCK_OWNER:-rollback}" "$$" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$HOST_LOCK_META"
+                  export HOST_LOCK_HELD_PATH="$HOST_LOCK_PATH"
+                fi
+                (
+                  set -euo pipefail
+                  SYSTEMCTL=(systemctl)
+                  NGINX=(nginx)
+                  SUDO_MV=(mv)
+                  if [ "$(id -u)" -ne 0 ] && [ "${USE_SUDO_SYSTEMCTL:-true}" = "true" ]; then
+                    SYSTEMCTL=(sudo -n systemctl)
+                    NGINX=(sudo -n nginx)
+                    SUDO_MV=(sudo -n mv)
+                  fi
+                  TARGET_DIR="${APP_DIR}/releases/${RELEASE_ID}"
+                  TMP_LINK="${APP_DIR}/.current.rollback.$$"
+                  ln -sfn "$TARGET_DIR" "$TMP_LINK"
+                  if command -v python3 >/dev/null 2>&1; then
+                    python3 -c 'import os, sys; os.replace(sys.argv[1], sys.argv[2])' "$TMP_LINK" "${APP_DIR}/current"
+                  else
+                    mv -Tf "$TMP_LINK" "${APP_DIR}/current"
+                  fi
+                  if [ -n "$UPSTREAM_CONFIG_PATH" ]; then
+                    TMP_UPSTREAM="$(mktemp)"
+                    BACKUP_UPSTREAM=""
+                    if [ -f "$UPSTREAM_CONFIG_PATH" ]; then
+                      BACKUP_UPSTREAM="$(mktemp)"
+                      cp -a "$UPSTREAM_CONFIG_PATH" "$BACKUP_UPSTREAM"
+                    fi
+                    if [ -n "$UPSTREAM_NAME" ]; then
+                      printf 'upstream %s {\n    server 127.0.0.1:%s;\n    keepalive 32;\n}\n' \
+                        "$UPSTREAM_NAME" "$ACTIVE_PORT" > "$TMP_UPSTREAM"
+                    else
+                      printf 'server 127.0.0.1:%s;\n' "$ACTIVE_PORT" > "$TMP_UPSTREAM"
+                    fi
+                    chmod 644 "$TMP_UPSTREAM"
+                    if [ -w "$(dirname "$UPSTREAM_CONFIG_PATH")" ]; then
+                      mv -f "$TMP_UPSTREAM" "$UPSTREAM_CONFIG_PATH"
+                    else
+                      "${SUDO_MV[@]}" -f "$TMP_UPSTREAM" "$UPSTREAM_CONFIG_PATH"
+                    fi
+                    if [ -z "$SWITCH_COMMAND" ] && [ "${RELOAD_NGINX:-true}" = "true" ]; then
+                      if ! "${NGINX[@]}" -t; then
+                        if [ -n "$BACKUP_UPSTREAM" ] && [ -f "$BACKUP_UPSTREAM" ]; then
+                          if [ -w "$(dirname "$UPSTREAM_CONFIG_PATH")" ]; then
+                            mv -f "$BACKUP_UPSTREAM" "$UPSTREAM_CONFIG_PATH"
+                          else
+                            "${SUDO_MV[@]}" -f "$BACKUP_UPSTREAM" "$UPSTREAM_CONFIG_PATH"
+                          fi
+                        fi
+                        exit 1
+                      fi
+                      "${SYSTEMCTL[@]}" reload nginx
+                    fi
+                    if [ -n "$BACKUP_UPSTREAM" ] && [ -f "$BACKUP_UPSTREAM" ]; then
+                      rm -f "$BACKUP_UPSTREAM"
+                    fi
+                  fi
+                  if [ -n "$SWITCH_COMMAND" ]; then
+                    export APP_DIR RELEASE_ID ACTIVE_SLOT ACTIVE_PORT PREVIOUS_SLOT PREVIOUS_PORT UPSTREAM_CONFIG_PATH
+                    cd "${APP_DIR}/current"
+                    bash -euo pipefail -c "$SWITCH_COMMAND"
+                  fi
+                  printf '%s\n' "$ACTIVE_SLOT" > "${APP_DIR}/active_slot"
+                  if [ -n "$EXTRA_SERVICES" ]; then
+                    IFS=',' read -ra SVCS <<< "$EXTRA_SERVICES"
+                    for svc in "${SVCS[@]}"; do
+                      svc="$(echo "$svc" | xargs)"
+                      [ -z "$svc" ] && continue
+                      if "${SYSTEMCTL[@]}" is-enabled "$svc" >/dev/null 2>&1; then
+                        "${SYSTEMCTL[@]}" restart "$svc"
+                      fi
+                    done
+                  fi
+                )
+          REMOTE
+            fi
+          else
+            printf -v q_lock '%q' "$HOST_LOCK_PATH"
+            printf -v q_wait '%q' "$HOST_LOCK_WAIT_SECONDS"
+            printf -v q_owner '%q' "$LOCK_OWNER"
+            printf -v q_app '%q' "$APP_DIR_VALUE"
+            printf -v q_rel '%q' "$DEPLOY_RELEASE_ID"
+            printf -v q_svc '%q' "$SERVICE_NAME_VALUE"
+            printf -v q_extra '%q' "$EXTRA_SERVICES_VALUE"
+            printf -v q_sudo '%q' "$USE_SUDO_SYSTEMCTL_VALUE"
+            ssh "${SSH_OPTS[@]}" "${DEPLOY_USER_VALUE}@${SSH_HOST_VALUE}" \
+              "HOST_LOCK_PATH=$q_lock HOST_LOCK_WAIT_SECONDS=$q_wait HOST_LOCK_OWNER=$q_owner APP_DIR=$q_app RELEASE_ID=$q_rel SERVICE_NAME=$q_svc EXTRA_SERVICES=$q_extra USE_SUDO_SYSTEMCTL=$q_sudo bash -s" <<'REMOTE'
+              set -euo pipefail
+              if [ -n "${HOST_LOCK_PATH:-}" ]; then
+                case "$HOST_LOCK_PATH" in
+                  *.lock) HOST_LOCK_META="${HOST_LOCK_PATH%.lock}.meta" ;;
+                  *) HOST_LOCK_META="${HOST_LOCK_PATH}.meta" ;;
+                esac
+                WAIT_SECS="${HOST_LOCK_WAIT_SECONDS:-300}"
+                case "$WAIT_SECS" in
+                  ''|*[!0-9]*)
+                    echo "[host-lock] ERROR: host_lock_wait_seconds must be a non-negative integer (got: $WAIT_SECS)" >&2
+                    exit 2
+                    ;;
+                esac
+                mkdir -p "$(dirname "$HOST_LOCK_PATH")"
+                exec 8>"$HOST_LOCK_PATH"
+                if ! flock -w "$WAIT_SECS" 8; then
+                  echo "[host-lock] ERROR: timed out after ${WAIT_SECS}s waiting for ${HOST_LOCK_PATH}" >&2
+                  if [ -r "$HOST_LOCK_META" ]; then
+                    echo "[host-lock] current lock holder:" >&2
+                    cat "$HOST_LOCK_META" >&2 || true
+                  fi
+                  exit 1
+                fi
+                trap 'rm -f "$HOST_LOCK_META"' EXIT
+                printf 'owner=%s\npid=%s\nacquired_at=%s\n' \
+                  "${HOST_LOCK_OWNER:-rollback}" "$$" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$HOST_LOCK_META"
+                export HOST_LOCK_HELD_PATH="$HOST_LOCK_PATH"
+              fi
+              (
+                set -euo pipefail
+                SYSTEMCTL=(systemctl)
+                if [ "$(id -u)" -ne 0 ] && [ "${USE_SUDO_SYSTEMCTL:-true}" = "true" ]; then
+                  SYSTEMCTL=(sudo -n systemctl)
+                fi
+                TARGET_DIR="${APP_DIR}/releases/${RELEASE_ID}"
+                if [ ! -d "$TARGET_DIR" ]; then
+                  echo "ERROR: target release directory missing: $TARGET_DIR" >&2
+                  exit 1
+                fi
+                TMP_LINK="${APP_DIR}/.current.rollback.$$"
+                ln -sfn "$TARGET_DIR" "$TMP_LINK"
+                if command -v python3 >/dev/null 2>&1; then
+                  python3 -c 'import os, sys; os.replace(sys.argv[1], sys.argv[2])' "$TMP_LINK" "${APP_DIR}/current"
+                else
+                  mv -Tf "$TMP_LINK" "${APP_DIR}/current"
+                fi
+                "${SYSTEMCTL[@]}" restart "$SERVICE_NAME"
+                if [ -n "$EXTRA_SERVICES" ]; then
+                  IFS=',' read -ra SVCS <<< "$EXTRA_SERVICES"
+                  for svc in "${SVCS[@]}"; do
+                    svc="$(echo "$svc" | xargs)"
+                    [ -z "$svc" ] && continue
+                    if "${SYSTEMCTL[@]}" is-enabled "$svc" >/dev/null 2>&1; then
+                      "${SYSTEMCTL[@]}" restart "$svc"
+                    fi
+                  done
+                fi
+              )
+          REMOTE
+
+            echo "DEPLOY_PHASE=rollback_verify" >> "$GITHUB_ENV"
+            if LOCAL_OUT="$(poll_local "$SERVICE_NAME_VALUE" "$DEPLOY_EFFECTIVE_HEALTH_URL" 2>&1)"; then
+              LOCAL_STATUS="$(printf '%s\n' "$LOCAL_OUT" | sed -n 's/^LOCAL_HEALTH_STATUS=//p' | tail -n 1)"
+            else
+              CHECK_FAILED=1
+              LOCAL_STATUS="$(printf '%s\n' "$LOCAL_OUT" | sed -n 's/^LOCAL_HEALTH_STATUS=//p' | tail -n 1)"
+              printf '%s\n' "$LOCAL_OUT" | tail -n 40 > artifacts/error-excerpt.txt
+            fi
+          fi
+
+          if [ "$CHECK_FAILED" -eq 0 ] && [ -n "$HEALTH_CHECK_COMMAND_VALUE" ]; then
+            printf -v q_app '%q' "$APP_DIR_VALUE"
+            printf -v q_rel '%q' "$DEPLOY_RELEASE_ID"
+            printf -v q_cmd '%q' "$HEALTH_CHECK_COMMAND_VALUE"
+            if ! PROBE_OUT="$(ssh "${SSH_OPTS[@]}" "${DEPLOY_USER_VALUE}@${SSH_HOST_VALUE}" \
+              "APP_DIR=$q_app RELEASE_ID=$q_rel HEALTH_CHECK_COMMAND=$q_cmd bash -s" <<'REMOTE' 2>&1
+              set -euo pipefail
+              export APP_DIR RELEASE_ID RELEASE_DIR="${APP_DIR}/releases/${RELEASE_ID}"
+              cd "${APP_DIR}/current"
+              bash -euo pipefail -c "$HEALTH_CHECK_COMMAND"
+          REMOTE
+            )"; then
+              CHECK_FAILED=1
+              printf '%s\n' "$PROBE_OUT" | tail -n 40 > artifacts/error-excerpt.txt
+            fi
+          fi
+
+          if [ "$CHECK_FAILED" -eq 0 ] && [ -n "$PUBLIC_HEALTH_URL_VALUE" ]; then
+            echo "DEPLOY_PHASE=public_health_check" >> "$GITHUB_ENV"
+            PUB_OK=0
+            PUB_DEADLINE=$(( $(date +%s) + PUBLIC_HEALTH_TIMEOUT_VALUE ))
+            while true; do
+              PUBLIC_STATUS="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 "$PUBLIC_HEALTH_URL_VALUE" || echo '000')"
+              if [ "$PUBLIC_STATUS" = "$HEALTH_EXPECTED_STATUS_VALUE" ]; then
+                PUB_OK=1
+                break
+              fi
+              if [ "$(date +%s)" -ge "$PUB_DEADLINE" ]; then
+                break
+              fi
+              sleep 2
+            done
+            if [ "$PUB_OK" -ne 1 ]; then
+              CHECK_FAILED=1
+              printf 'Public health check failed after rollback (%s): HTTP %s\n' "$PUBLIC_HEALTH_URL_VALUE" "${PUBLIC_STATUS:-000}" > artifacts/error-excerpt.txt
+            fi
+          fi
+
+          if [ "$CHECK_FAILED" -eq 0 ]; then
+            if [ "$STRATEGY_VALUE" = "blue-green" ] && [ "$STOP_PREVIOUS_SLOT_VALUE" = "true" ] && [ -n "${DEPLOY_PREVIOUS_SERVICE:-}" ]; then
+              sleep "$DRAIN_SECONDS_VALUE"
+              printf -v q_psvc '%q' "$DEPLOY_PREVIOUS_SERVICE"
+              printf -v q_sudo '%q' "$USE_SUDO_SYSTEMCTL_VALUE"
+              ssh "${SSH_OPTS[@]}" "${DEPLOY_USER_VALUE}@${SSH_HOST_VALUE}" \
+                "PREVIOUS_SERVICE=$q_psvc USE_SUDO_SYSTEMCTL=$q_sudo bash -s" <<'REMOTE'
+                set -euo pipefail
+                SYSTEMCTL=(systemctl)
+                if [ "$(id -u)" -ne 0 ] && [ "${USE_SUDO_SYSTEMCTL:-true}" = "true" ]; then
+                  SYSTEMCTL=(sudo -n systemctl)
+                fi
+                "${SYSTEMCTL[@]}" stop "$PREVIOUS_SERVICE" || true
+          REMOTE
+            fi
+
+            echo "ROLLBACK_RESULT=success" >> "$GITHUB_ENV"
+            LOCAL_STATUS_JSON="$LOCAL_STATUS" PUBLIC_STATUS_JSON="$PUBLIC_STATUS" HEALTH_URL_JSON="$DEPLOY_EFFECTIVE_HEALTH_URL" PUBLIC_URL_JSON="$PUBLIC_HEALTH_URL_VALUE" EXPECTED_JSON="$HEALTH_EXPECTED_STATUS_VALUE" TARGET_REL_JSON="$DEPLOY_RELEASE_ID" python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          local_status = os.environ["LOCAL_STATUS_JSON"]
+          pub_status = os.environ["PUBLIC_STATUS_JSON"]
+          pub_url = os.environ["PUBLIC_URL_JSON"]
+          summary = f"已回滚至 {os.environ['TARGET_REL_JSON']}，本地验活通过（HTTP {local_status}）"
+          if pub_url:
+              summary += f"；公网验活通过（HTTP {pub_status}）"
+          payload = {
+              "status": "success",
+              "check_type": "rollback_verify_v2",
+              "target": os.environ["HEALTH_URL_JSON"],
+              "public_target": pub_url or None,
+              "expected_status": int(os.environ["EXPECTED_JSON"]),
+              "observed_status": int(local_status) if local_status.isdigit() else local_status,
+              "public_observed_status": int(pub_status) if pub_status.isdigit() else (pub_status if pub_url else None),
+              "summary": summary,
+          }
+          Path("artifacts/release-smoke.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+          PY
+          else
+            echo "ROLLBACK_RESULT=failed" >> "$GITHUB_ENV"
+            LOCAL_STATUS_JSON="${LOCAL_STATUS:-无响应}" PUBLIC_STATUS_JSON="$PUBLIC_STATUS" HEALTH_URL_JSON="$DEPLOY_EFFECTIVE_HEALTH_URL" EXPECTED_JSON="$HEALTH_EXPECTED_STATUS_VALUE" TARGET_REL_JSON="$DEPLOY_RELEASE_ID" python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          payload = {
+              "status": "failure",
+              "check_type": "rollback_verify_v2",
+              "target": os.environ["HEALTH_URL_JSON"],
+              "expected_status": int(os.environ["EXPECTED_JSON"]),
+              "observed_status": os.environ["LOCAL_STATUS_JSON"],
+              "public_observed_status": os.environ["PUBLIC_STATUS_JSON"],
+              "summary": f"回滚至 {os.environ['TARGET_REL_JSON']} 后验活失败（local={os.environ['LOCAL_STATUS_JSON']}，public={os.environ['PUBLIC_STATUS_JSON']}）",
+          }
+          Path("artifacts/release-smoke.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+          PY
+            exit 1
+          fi
+
+      - name: Run post-rollback script
+        if: inputs.post_rollback_script != ''
+        env:
+          SSH_HOST_VALUE: ${{ secrets.SSH_HOST }}
+          DEPLOY_USER_VALUE: ${{ inputs.deploy_user }}
+          SSH_PORT_VALUE: ${{ inputs.ssh_port }}
+          APP_DIR_VALUE: ${{ inputs.app_dir }}
+          POST_ROLLBACK_SCRIPT_VALUE: ${{ inputs.post_rollback_script }}
+          HOST_LOCK_PATH: ${{ inputs.host_lock_path }}
+          HOST_LOCK_WAIT_SECONDS: ${{ inputs.host_lock_wait_seconds }}
+        run: |
+          set -euo pipefail
+          echo "DEPLOY_PHASE=post_deploy_script" >> "$GITHUB_ENV"
+          LOCK_OWNER="${GITHUB_REPOSITORY##*/}@${GITHUB_SHA:0:7}#run-${GITHUB_RUN_ID:-manual}:post-rollback"
+          printf -v q_lock '%q' "$HOST_LOCK_PATH"
+          printf -v q_wait '%q' "$HOST_LOCK_WAIT_SECONDS"
+          printf -v q_owner '%q' "$LOCK_OWNER"
+          printf -v q_app '%q' "$APP_DIR_VALUE"
+          printf -v q_rel '%q' "$DEPLOY_RELEASE_ID"
+          printf -v q_post '%q' "$POST_ROLLBACK_SCRIPT_VALUE"
+          SSH_OPTS=(-i ~/.ssh/key.pem -p "$SSH_PORT_VALUE" -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15)
+          ssh "${SSH_OPTS[@]}" "${DEPLOY_USER_VALUE}@${SSH_HOST_VALUE}" \
+            "HOST_LOCK_PATH=$q_lock HOST_LOCK_WAIT_SECONDS=$q_wait HOST_LOCK_OWNER=$q_owner APP_DIR=$q_app RELEASE_ID=$q_rel POST_ROLLBACK_SCRIPT=$q_post bash -s" <<'REMOTE'
+            set -euo pipefail
+            if [ -n "${HOST_LOCK_PATH:-}" ]; then
+              case "$HOST_LOCK_PATH" in
+                *.lock) HOST_LOCK_META="${HOST_LOCK_PATH%.lock}.meta" ;;
+                *) HOST_LOCK_META="${HOST_LOCK_PATH}.meta" ;;
+              esac
+              WAIT_SECS="${HOST_LOCK_WAIT_SECONDS:-300}"
+              case "$WAIT_SECS" in
+                ''|*[!0-9]*)
+                  echo "[host-lock] ERROR: host_lock_wait_seconds must be a non-negative integer (got: $WAIT_SECS)" >&2
+                  exit 2
+                  ;;
+              esac
+              mkdir -p "$(dirname "$HOST_LOCK_PATH")"
+              exec 8>"$HOST_LOCK_PATH"
+              if ! flock -w "$WAIT_SECS" 8; then
+                echo "[host-lock] ERROR: timed out after ${WAIT_SECS}s waiting for ${HOST_LOCK_PATH}" >&2
+                if [ -r "$HOST_LOCK_META" ]; then
+                  echo "[host-lock] current lock holder:" >&2
+                  cat "$HOST_LOCK_META" >&2 || true
+                fi
+                exit 1
+              fi
+              trap 'rm -f "$HOST_LOCK_META"' EXIT
+              printf 'owner=%s\npid=%s\nacquired_at=%s\n' \
+                "${HOST_LOCK_OWNER:-rollback}" "$$" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$HOST_LOCK_META"
+              export HOST_LOCK_HELD_PATH="$HOST_LOCK_PATH"
+            fi
+            (
+              set -euo pipefail
+              export APP_DIR RELEASE_ID RELEASE_DIR="${APP_DIR}/releases/${RELEASE_ID}"
+              cd "${APP_DIR}/current"
+              bash -euo pipefail -c "$POST_ROLLBACK_SCRIPT"
+            )
+          REMOTE
+
+      - name: Mark rollback completed
+        id: finalize
+        if: always()
+        env:
+          JOB_STATUS_VALUE: ${{ job.status }}
+        run: |
+          if [ "$JOB_STATUS_VALUE" = "success" ]; then
+            echo "DEPLOY_PHASE=completed" >> "$GITHUB_ENV"
+            echo "rollback_status=success" >> "$GITHUB_OUTPUT"
+          else
+            echo "rollback_status=failure" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Write rollback report
+        if: always()
+        env:
+          DEPLOY_STATUS: ${{ job.status }}
+          WORKFLOWS_REPO: ${{ inputs.workflows_repository }}
+          WORKFLOWS_REF: ${{ inputs.workflows_ref }}
+          SUMMARY_SUBJECT: ${{ inputs.summary_subject }}
+          PUBLIC_URL_VALUE: ${{ inputs.public_url }}
+          SERVICE_NAME_VALUE: ${{ inputs.service_name }}
+          APP_DIR_VALUE: ${{ inputs.app_dir }}
+        run: |
+          set -euo pipefail
+          STATUS="$DEPLOY_STATUS"
+          if [ "$STATUS" != "success" ]; then
+            STATUS="failure"
+          fi
+          REPORT_WRITER="scripts/deploy/write_report.py"
+          if [ ! -f "$REPORT_WRITER" ]; then
+            REPORT_WRITER="$RUNNER_TEMP/write_report.py"
+            curl -fsSL "https://raw.githubusercontent.com/${WORKFLOWS_REPO}/${WORKFLOWS_REF}/scripts/deploy/write_report.py" -o "$REPORT_WRITER"
+          fi
+          python3 "$REPORT_WRITER" \
+            --output-dir artifacts \
+            --status "$STATUS" \
+            --action rollback \
+            --environment "${DEPLOY_ENVIRONMENT:-production}" \
+            --actor "${GITHUB_ACTOR:-}" \
+            --started-at "${DEPLOY_STARTED_AT:-}" \
+            --deploy-mode "${DEPLOY_MODE:-rollback}" \
+            --release-id "${DEPLOY_RELEASE_ID:-}" \
+            --previous-release "${DEPLOY_PREVIOUS_RELEASE:-}" \
+            --error-excerpt-file artifacts/error-excerpt.txt \
+            --subject "$SUMMARY_SUBJECT" \
+            --public-url "$PUBLIC_URL_VALUE" \
+            --health-url "${DEPLOY_EFFECTIVE_HEALTH_URL:-}" \
+            --service-name "$SERVICE_NAME_VALUE" \
+            --target-path "$APP_DIR_VALUE" \
+            --phase "${DEPLOY_PHASE:-unknown}" \
+            --rollback-attempted "true" \
+            --rollback-result "${ROLLBACK_RESULT:-failed}" \
+            --smoke-file artifacts/release-smoke.json \
+            --legacy-receipt deploy-receipt.txt
+          cat artifacts/deploy-report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Send rollback notifications
+        if: always() && (inputs.notify_feishu || inputs.notify_dm)
+        env:
+          WORKFLOWS_REPO: ${{ inputs.workflows_repository }}
+          WORKFLOWS_REF: ${{ inputs.workflows_ref }}
+          DEPLOY_NOTIFY_FEISHU: ${{ inputs.notify_feishu }}
+          DEPLOY_NOTIFY_DM: ${{ inputs.notify_dm }}
+          FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
+          FEISHU_WEBHOOK_SECRET: ${{ secrets.FEISHU_WEBHOOK_SECRET }}
+          FEISHU_APP_ID: ${{ secrets.FEISHU_APP_ID }}
+          FEISHU_APP_SECRET: ${{ secrets.FEISHU_APP_SECRET }}
+          FEISHU_RECEIVE_ID: ${{ secrets.FEISHU_RECEIVE_ID }}
+          FEISHU_CONFIG_PATH: ${{ inputs.notify_feishu_config_path }}
+          FEISHU_BOT_ID: ${{ inputs.notify_feishu_bot_id }}
+          DM_INTERNAL_TOKEN: ${{ secrets.DM_INTERNAL_TOKEN }}
+          DM_ENV_PATH: ${{ inputs.notify_dm_env_path }}
+          DM_NOTIFY_URL: ${{ inputs.notify_dm_url }}
+          DM_NOTIFY_SENDER_ID: ${{ inputs.notify_dm_sender_id }}
+          DM_NOTIFY_RECIPIENT_ID: ${{ inputs.notify_dm_recipient_id }}
+          SSH_HOST_VALUE: ${{ secrets.SSH_HOST }}
+          DEPLOY_USER_VALUE: ${{ inputs.deploy_user }}
+          SSH_PORT_VALUE: ${{ inputs.ssh_port }}
+        run: |
+          set +e
+          if [ ! -f artifacts/deploy-report.json ]; then
+            echo "deploy-report.json missing; skip rollback notifications"
+            exit 0
+          fi
+
+          NOTIFY_SCRIPT="scripts/deploy/notify_report.py"
+          if [ ! -f "$NOTIFY_SCRIPT" ]; then
+            NOTIFY_SCRIPT="$RUNNER_TEMP/notify_report.py"
+            curl -fsSL "https://raw.githubusercontent.com/${WORKFLOWS_REPO}/${WORKFLOWS_REF}/scripts/deploy/notify_report.py" -o "$NOTIFY_SCRIPT" || {
+              echo "failed to fetch notify_report.py; skip rollback notifications"
+              exit 0
+            }
+          fi
+
+          DIRECT_FEISHU="false"
+          REMOTE_FEISHU="false"
+          if [ "$DEPLOY_NOTIFY_FEISHU" = "true" ]; then
+            if [ -n "$FEISHU_WEBHOOK_URL" ] || { [ -n "$FEISHU_APP_ID" ] && [ -n "$FEISHU_APP_SECRET" ] && [ -n "$FEISHU_RECEIVE_ID" ]; }; then
+              DIRECT_FEISHU="true"
+            elif [ -n "$FEISHU_CONFIG_PATH" ]; then
+              REMOTE_FEISHU="true"
+            fi
+          fi
+
+          DIRECT_DM="false"
+          REMOTE_DM="false"
+          if [ "$DEPLOY_NOTIFY_DM" = "true" ]; then
+            if [ -n "$DM_INTERNAL_TOKEN" ] && [ -n "$DM_NOTIFY_URL" ]; then
+              DIRECT_DM="true"
+            elif [ -n "$DM_ENV_PATH" ]; then
+              REMOTE_DM="true"
+            fi
+          fi
+
+          if [ "$DIRECT_FEISHU" = "true" ] || [ "$DIRECT_DM" = "true" ]; then
+            DEPLOY_NOTIFY_FEISHU="$DIRECT_FEISHU" \
+            DEPLOY_NOTIFY_DM="$DIRECT_DM" \
+            FEISHU_CONFIG_PATH="" \
+            DM_ENV_PATH="" \
+            python3 "$NOTIFY_SCRIPT" --report-json artifacts/deploy-report.json --output-dir artifacts/notify-direct || true
+            cp artifacts/notify-direct/*.json artifacts/ 2>/dev/null || true
+          fi
+
+          if { [ "$REMOTE_FEISHU" = "true" ] || [ "$REMOTE_DM" = "true" ]; } && [ -f ~/.ssh/key.pem ] && [ -f ~/.ssh/known_hosts ]; then
+            SSH_OPTS=(-i ~/.ssh/key.pem -p "$SSH_PORT_VALUE" -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15)
+            SCP_OPTS=(-i ~/.ssh/key.pem -P "$SSH_PORT_VALUE" -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15)
+            SSH_TARGET="${DEPLOY_USER_VALUE}@${SSH_HOST_VALUE}"
+            REMOTE_DIR="/tmp/deploy-notify-${GITHUB_RUN_ID:-manual}"
+            ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "rm -rf '$REMOTE_DIR' && mkdir -p '$REMOTE_DIR/out'" || exit 0
+            scp "${SCP_OPTS[@]}" "$NOTIFY_SCRIPT" "$SSH_TARGET:$REMOTE_DIR/notify_report.py" >/dev/null 2>&1 || exit 0
+            scp "${SCP_OPTS[@]}" artifacts/deploy-report.json "$SSH_TARGET:$REMOTE_DIR/deploy-report.json" >/dev/null 2>&1 || exit 0
+
+            printf -v q_feishu '%q' "$REMOTE_FEISHU"
+            printf -v q_dm '%q' "$REMOTE_DM"
+            printf -v q_feishu_config '%q' "$FEISHU_CONFIG_PATH"
+            printf -v q_feishu_bot '%q' "$FEISHU_BOT_ID"
+            printf -v q_dm_env '%q' "$DM_ENV_PATH"
+            printf -v q_dm_url '%q' "$DM_NOTIFY_URL"
+            printf -v q_dm_sender '%q' "$DM_NOTIFY_SENDER_ID"
+            printf -v q_dm_recipient '%q' "$DM_NOTIFY_RECIPIENT_ID"
+
+            remote_env="DEPLOY_NOTIFY_FEISHU=$q_feishu DEPLOY_NOTIFY_DM=$q_dm"
+            remote_env="$remote_env FEISHU_CONFIG_PATH=$q_feishu_config FEISHU_BOT_ID=$q_feishu_bot"
+            remote_env="$remote_env DM_ENV_PATH=$q_dm_env DM_NOTIFY_URL=$q_dm_url"
+            remote_env="$remote_env DM_NOTIFY_SENDER_ID=$q_dm_sender DM_NOTIFY_RECIPIENT_ID=$q_dm_recipient"
+            ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "$remote_env python3 '$REMOTE_DIR/notify_report.py' --report-json '$REMOTE_DIR/deploy-report.json' --output-dir '$REMOTE_DIR/out'" || true
+            scp "${SCP_OPTS[@]}" "$SSH_TARGET:$REMOTE_DIR/out/*.json" artifacts/ >/dev/null 2>&1 || true
+            ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "rm -rf '$REMOTE_DIR'" >/dev/null 2>&1 || true
+          fi
+          exit 0
+
+      - name: Upload rollback receipt
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: rollback-receipt
+          path: |
+            artifacts
+            deploy-receipt.txt
+          if-no-files-found: ignore
