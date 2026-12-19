@@ -75,6 +75,16 @@ on:
         required: false
         type: string
         default: ""
+      host_lock_path:
+        description: "Optional remote flock file path to serialize host-level critical sections (disabled when empty)"
+        required: false
+        type: string
+        default: ""
+      host_lock_wait_seconds:
+        description: "Maximum seconds to wait for host_lock_path before aborting"
+        required: false
+        type: number
+        default: 300
       notify_feishu:
         description: "Send deploy receipt to Feishu via the shared remote notifier"
         required: false
@@ -215,35 +225,84 @@ jobs:
           REMOTE
 
       - name: Restart services
+        env:
+          HOST_LOCK_PATH: ${{ inputs.host_lock_path }}
+          HOST_LOCK_WAIT_SECONDS: ${{ inputs.host_lock_wait_seconds }}
+          SERVICE_NAME: ${{ inputs.service_name }}
+          EXTRA_SERVICES: ${{ inputs.extra_services }}
+          SSH_HOST_VALUE: ${{ secrets.SSH_HOST }}
         run: |
+          set -euo pipefail
           echo "DEPLOY_PHASE=restart_services" >> "$GITHUB_ENV"
-          ssh -i ~/.ssh/key.pem root@${{ secrets.SSH_HOST }} bash -s <<'REMOTE'
+          LOCK_OWNER="${GITHUB_REPOSITORY##*/}@${GITHUB_SHA:0:7}#run-${GITHUB_RUN_ID:-manual}:restart"
+          printf -v q_lock '%q' "$HOST_LOCK_PATH"
+          printf -v q_wait '%q' "$HOST_LOCK_WAIT_SECONDS"
+          printf -v q_owner '%q' "$LOCK_OWNER"
+          printf -v q_service '%q' "$SERVICE_NAME"
+          printf -v q_extra '%q' "$EXTRA_SERVICES"
+          ssh -i ~/.ssh/key.pem root@"$SSH_HOST_VALUE" \
+            "HOST_LOCK_PATH=$q_lock HOST_LOCK_WAIT_SECONDS=$q_wait HOST_LOCK_OWNER=$q_owner SERVICE_NAME=$q_service EXTRA_SERVICES=$q_extra bash -s" <<'REMOTE'
             set -euo pipefail
-            systemctl restart "${{ inputs.service_name }}"
-            echo "Restarted ${{ inputs.service_name }}"
-
-            EXTRA="${{ inputs.extra_services }}"
-            if [ -n "$EXTRA" ]; then
-              IFS=',' read -ra SVCS <<< "$EXTRA"
-              for svc in "${SVCS[@]}"; do
-                svc=$(echo "$svc" | xargs)
-                if systemctl is-enabled "$svc" 2>/dev/null; then
-                  systemctl restart "$svc"
-                  echo "Restarted $svc"
-                else
-                  echo "Skipped $svc (not enabled)"
+            if [ -n "${HOST_LOCK_PATH:-}" ]; then
+              case "$HOST_LOCK_PATH" in
+                *.lock) HOST_LOCK_META="${HOST_LOCK_PATH%.lock}.meta" ;;
+                *) HOST_LOCK_META="${HOST_LOCK_PATH}.meta" ;;
+              esac
+              WAIT_SECS="${HOST_LOCK_WAIT_SECONDS:-300}"
+              case "$WAIT_SECS" in
+                ''|*[!0-9]*)
+                  echo "[host-lock] ERROR: host_lock_wait_seconds must be a non-negative integer (got: $WAIT_SECS)" >&2
+                  exit 2
+                  ;;
+              esac
+              mkdir -p "$(dirname "$HOST_LOCK_PATH")"
+              exec 8>"$HOST_LOCK_PATH"
+              if ! flock -w "$WAIT_SECS" 8; then
+                echo "[host-lock] ERROR: timed out after ${WAIT_SECS}s waiting for ${HOST_LOCK_PATH}" >&2
+                if [ -r "$HOST_LOCK_META" ]; then
+                  echo "[host-lock] current lock holder:" >&2
+                  cat "$HOST_LOCK_META" >&2 || true
                 fi
-              done
+                exit 1
+              fi
+              trap 'rm -f "$HOST_LOCK_META"' EXIT
+              printf 'owner=%s\npid=%s\nacquired_at=%s\n' \
+                "${HOST_LOCK_OWNER:-deploy}" "$$" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$HOST_LOCK_META"
+              export HOST_LOCK_HELD_PATH="$HOST_LOCK_PATH"
             fi
+            (
+              set -euo pipefail
+              systemctl restart "$SERVICE_NAME"
+              echo "Restarted $SERVICE_NAME"
+
+              if [ -n "$EXTRA_SERVICES" ]; then
+                IFS=',' read -ra SVCS <<< "$EXTRA_SERVICES"
+                for svc in "${SVCS[@]}"; do
+                  svc=$(echo "$svc" | xargs)
+                  if systemctl is-enabled "$svc" 2>/dev/null; then
+                    systemctl restart "$svc"
+                    echo "Restarted $svc"
+                  else
+                    echo "Skipped $svc (not enabled)"
+                  fi
+                done
+              fi
+            )
           REMOTE
 
       - name: Health check
+        env:
+          HOST_LOCK_PATH: ${{ inputs.host_lock_path }}
+          HOST_LOCK_WAIT_SECONDS: ${{ inputs.host_lock_wait_seconds }}
+          APP_DIR_VALUE: ${{ inputs.app_dir }}
+          SERVICE_NAME: ${{ inputs.service_name }}
+          SSH_HOST_VALUE: ${{ secrets.SSH_HOST }}
         run: |
           echo "DEPLOY_PHASE=health_check" >> "$GITHUB_ENV"
           mkdir -p artifacts
           echo "Waiting ${{ inputs.health_wait }} seconds for service to start..."
           sleep ${{ inputs.health_wait }}
-          STATUS=$(ssh -i ~/.ssh/key.pem root@${{ secrets.SSH_HOST }} \
+          STATUS=$(ssh -i ~/.ssh/key.pem root@"$SSH_HOST_VALUE" \
             "curl -sf -o /dev/null -w '%{http_code}' ${{ inputs.health_url }}" || true)
           if [ "$STATUS" = "200" ]; then
             echo "Health check passed - HTTP $STATUS"
@@ -257,27 +316,63 @@ jobs:
             echo "Health check FAILED - HTTP $STATUS"
             echo ""
             echo "=== Recent service logs ==="
-            ssh -i ~/.ssh/key.pem root@${{ secrets.SSH_HOST }} \
+            ssh -i ~/.ssh/key.pem root@"$SSH_HOST_VALUE" \
               "journalctl -u ${{ inputs.service_name }} -n 40 --no-pager" || true
             echo ""
             echo "=== Rolling back to previous version ==="
             ROLLBACK_STATUS="failed"
-            if ssh -i ~/.ssh/key.pem root@${{ secrets.SSH_HOST }} bash -s <<'REMOTE'
+            LOCK_OWNER="${GITHUB_REPOSITORY##*/}@${GITHUB_SHA:0:7}#run-${GITHUB_RUN_ID:-manual}:rollback"
+            printf -v q_lock '%q' "$HOST_LOCK_PATH"
+            printf -v q_wait '%q' "$HOST_LOCK_WAIT_SECONDS"
+            printf -v q_owner '%q' "$LOCK_OWNER"
+            printf -v q_app_dir '%q' "$APP_DIR_VALUE"
+            printf -v q_service '%q' "$SERVICE_NAME"
+            if ssh -i ~/.ssh/key.pem root@"$SSH_HOST_VALUE" \
+              "HOST_LOCK_PATH=$q_lock HOST_LOCK_WAIT_SECONDS=$q_wait HOST_LOCK_OWNER=$q_owner APP_DIR=$q_app_dir SERVICE_NAME=$q_service bash -s" <<'REMOTE'
               set -euo pipefail
-              APP_DIR="${{ inputs.app_dir }}"
-              if [ -d "${APP_DIR}.prev" ]; then
-                if [ -L "$APP_DIR" ]; then
-                  echo "ERROR: $APP_DIR is a symlink, aborting rollback"
+              if [ -n "${HOST_LOCK_PATH:-}" ]; then
+                case "$HOST_LOCK_PATH" in
+                  *.lock) HOST_LOCK_META="${HOST_LOCK_PATH%.lock}.meta" ;;
+                  *) HOST_LOCK_META="${HOST_LOCK_PATH}.meta" ;;
+                esac
+                WAIT_SECS="${HOST_LOCK_WAIT_SECONDS:-300}"
+                case "$WAIT_SECS" in
+                  ''|*[!0-9]*)
+                    echo "[host-lock] ERROR: host_lock_wait_seconds must be a non-negative integer (got: $WAIT_SECS)" >&2
+                    exit 3
+                    ;;
+                esac
+                mkdir -p "$(dirname "$HOST_LOCK_PATH")"
+                exec 8>"$HOST_LOCK_PATH"
+                if ! flock -w "$WAIT_SECS" 8; then
+                  echo "[host-lock] ERROR: timed out after ${WAIT_SECS}s waiting for ${HOST_LOCK_PATH}" >&2
+                  if [ -r "$HOST_LOCK_META" ]; then
+                    echo "[host-lock] current lock holder:" >&2
+                    cat "$HOST_LOCK_META" >&2 || true
+                  fi
                   exit 1
                 fi
-                rm -rf "$APP_DIR"
-                mv "${APP_DIR}.prev" "$APP_DIR"
-                systemctl restart "${{ inputs.service_name }}"
-                echo "Rolled back and restarted ${{ inputs.service_name }}"
-                exit 0
+                trap 'rm -f "$HOST_LOCK_META"' EXIT
+                printf 'owner=%s\npid=%s\nacquired_at=%s\n' \
+                  "${HOST_LOCK_OWNER:-deploy}" "$$" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$HOST_LOCK_META"
+                export HOST_LOCK_HELD_PATH="$HOST_LOCK_PATH"
               fi
-              echo "No .prev snapshot found, cannot rollback"
-              exit 2
+              (
+                set -euo pipefail
+                if [ -d "${APP_DIR}.prev" ]; then
+                  if [ -L "$APP_DIR" ]; then
+                    echo "ERROR: $APP_DIR is a symlink, aborting rollback"
+                    exit 1
+                  fi
+                  rm -rf "$APP_DIR"
+                  mv "${APP_DIR}.prev" "$APP_DIR"
+                  systemctl restart "$SERVICE_NAME"
+                  echo "Rolled back and restarted $SERVICE_NAME"
+                  exit 0
+                fi
+                echo "No .prev snapshot found, cannot rollback"
+                exit 2
+              )
           REMOTE
             then
               ROLLBACK_STATUS="success"
@@ -298,11 +393,51 @@ jobs:
 
       - name: Run post-deploy script
         if: inputs.post_deploy_script != ''
+        env:
+          HOST_LOCK_PATH: ${{ inputs.host_lock_path }}
+          HOST_LOCK_WAIT_SECONDS: ${{ inputs.host_lock_wait_seconds }}
+          SSH_HOST_VALUE: ${{ secrets.SSH_HOST }}
         run: |
+          set -euo pipefail
           echo "DEPLOY_PHASE=post_deploy_script" >> "$GITHUB_ENV"
-          ssh -i ~/.ssh/key.pem root@${{ secrets.SSH_HOST }} bash -s <<'REMOTE'
+          LOCK_OWNER="${GITHUB_REPOSITORY##*/}@${GITHUB_SHA:0:7}#run-${GITHUB_RUN_ID:-manual}:post-deploy"
+          printf -v q_lock '%q' "$HOST_LOCK_PATH"
+          printf -v q_wait '%q' "$HOST_LOCK_WAIT_SECONDS"
+          printf -v q_owner '%q' "$LOCK_OWNER"
+          ssh -i ~/.ssh/key.pem root@"$SSH_HOST_VALUE" \
+            "HOST_LOCK_PATH=$q_lock HOST_LOCK_WAIT_SECONDS=$q_wait HOST_LOCK_OWNER=$q_owner bash -s" <<'REMOTE'
             set -euo pipefail
-            ${{ inputs.post_deploy_script }}
+            if [ -n "${HOST_LOCK_PATH:-}" ]; then
+              case "$HOST_LOCK_PATH" in
+                *.lock) HOST_LOCK_META="${HOST_LOCK_PATH%.lock}.meta" ;;
+                *) HOST_LOCK_META="${HOST_LOCK_PATH}.meta" ;;
+              esac
+              WAIT_SECS="${HOST_LOCK_WAIT_SECONDS:-300}"
+              case "$WAIT_SECS" in
+                ''|*[!0-9]*)
+                  echo "[host-lock] ERROR: host_lock_wait_seconds must be a non-negative integer (got: $WAIT_SECS)" >&2
+                  exit 2
+                  ;;
+              esac
+              mkdir -p "$(dirname "$HOST_LOCK_PATH")"
+              exec 8>"$HOST_LOCK_PATH"
+              if ! flock -w "$WAIT_SECS" 8; then
+                echo "[host-lock] ERROR: timed out after ${WAIT_SECS}s waiting for ${HOST_LOCK_PATH}" >&2
+                if [ -r "$HOST_LOCK_META" ]; then
+                  echo "[host-lock] current lock holder:" >&2
+                  cat "$HOST_LOCK_META" >&2 || true
+                fi
+                exit 1
+              fi
+              trap 'rm -f "$HOST_LOCK_META"' EXIT
+              printf 'owner=%s\npid=%s\nacquired_at=%s\n' \
+                "${HOST_LOCK_OWNER:-deploy}" "$$" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$HOST_LOCK_META"
+              export HOST_LOCK_HELD_PATH="$HOST_LOCK_PATH"
+            fi
+            (
+              set -euo pipefail
+              ${{ inputs.post_deploy_script }}
+            )
           REMOTE
 
       - name: Auto version tag

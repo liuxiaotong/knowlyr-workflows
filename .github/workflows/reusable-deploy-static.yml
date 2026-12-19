@@ -45,6 +45,16 @@ on:
         required: false
         type: string
         default: ""
+      host_lock_path:
+        description: "Optional remote flock file path to serialize host-level critical sections (disabled when empty)"
+        required: false
+        type: string
+        default: ""
+      host_lock_wait_seconds:
+        description: "Maximum seconds to wait for host_lock_path before aborting"
+        required: false
+        type: number
+        default: 300
       auto_tag:
         description: "Whether to auto-create a version tag after deploy"
         required: false
@@ -800,41 +810,169 @@ jobs:
           echo "Health check passed"
 
       - name: Atomic switch to live
+        env:
+          HOST_LOCK_PATH: ${{ inputs.host_lock_path }}
+          HOST_LOCK_WAIT_SECONDS: ${{ inputs.host_lock_wait_seconds }}
+          WEBROOT_VALUE: ${{ inputs.webroot }}
+          SSH_HOST_VALUE: ${{ secrets.SSH_HOST }}
         run: |
+          set -euo pipefail
           echo "DEPLOY_PHASE=atomic_switch" >> "$GITHUB_ENV"
-          WEBROOT="${{ inputs.webroot }}"
+          WEBROOT="$WEBROOT_VALUE"
           STAGING="${WEBROOT}.new"
-          ssh -i ~/.ssh/key.pem -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes root@${{ secrets.SSH_HOST }} "\
-            rm -rf ${WEBROOT}.prev && \
-            mv ${WEBROOT} ${WEBROOT}.prev && \
-            mv ${STAGING} ${WEBROOT}"
+          LOCK_OWNER="${GITHUB_REPOSITORY##*/}@${GITHUB_SHA:0:7}#run-${GITHUB_RUN_ID:-manual}:atomic-switch"
+          printf -v q_lock '%q' "$HOST_LOCK_PATH"
+          printf -v q_wait '%q' "$HOST_LOCK_WAIT_SECONDS"
+          printf -v q_owner '%q' "$LOCK_OWNER"
+          printf -v q_webroot '%q' "$WEBROOT"
+          printf -v q_staging '%q' "$STAGING"
+          ssh -i ~/.ssh/key.pem -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes root@"$SSH_HOST_VALUE" \
+            "HOST_LOCK_PATH=$q_lock HOST_LOCK_WAIT_SECONDS=$q_wait HOST_LOCK_OWNER=$q_owner WEBROOT=$q_webroot STAGING=$q_staging bash -s" <<'REMOTE'
+            set -euo pipefail
+            if [ -n "${HOST_LOCK_PATH:-}" ]; then
+              case "$HOST_LOCK_PATH" in
+                *.lock) HOST_LOCK_META="${HOST_LOCK_PATH%.lock}.meta" ;;
+                *) HOST_LOCK_META="${HOST_LOCK_PATH}.meta" ;;
+              esac
+              WAIT_SECS="${HOST_LOCK_WAIT_SECONDS:-300}"
+              case "$WAIT_SECS" in
+                ''|*[!0-9]*)
+                  echo "[host-lock] ERROR: host_lock_wait_seconds must be a non-negative integer (got: $WAIT_SECS)" >&2
+                  exit 2
+                  ;;
+              esac
+              mkdir -p "$(dirname "$HOST_LOCK_PATH")"
+              exec 8>"$HOST_LOCK_PATH"
+              if ! flock -w "$WAIT_SECS" 8; then
+                echo "[host-lock] ERROR: timed out after ${WAIT_SECS}s waiting for ${HOST_LOCK_PATH}" >&2
+                if [ -r "$HOST_LOCK_META" ]; then
+                  echo "[host-lock] current lock holder:" >&2
+                  cat "$HOST_LOCK_META" >&2 || true
+                fi
+                exit 1
+              fi
+              trap 'rm -f "$HOST_LOCK_META"' EXIT
+              printf 'owner=%s\npid=%s\nacquired_at=%s\n' \
+                "${HOST_LOCK_OWNER:-deploy}" "$$" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$HOST_LOCK_META"
+              export HOST_LOCK_HELD_PATH="$HOST_LOCK_PATH"
+            fi
+            (
+              set -euo pipefail
+              rm -rf "${WEBROOT}.prev"
+              mv "$WEBROOT" "${WEBROOT}.prev"
+              mv "$STAGING" "$WEBROOT"
+            )
+          REMOTE
           echo "Deployed to ${WEBROOT} (previous version saved as .prev)"
           echo "ROLLBACK_RESULT=available_if_needed" >> "$GITHUB_ENV"
 
       - name: Restore server-managed directories
         if: inputs.restore_dirs != ''
+        env:
+          HOST_LOCK_PATH: ${{ inputs.host_lock_path }}
+          HOST_LOCK_WAIT_SECONDS: ${{ inputs.host_lock_wait_seconds }}
+          WEBROOT_VALUE: ${{ inputs.webroot }}
+          RESTORE_DIRS_VALUE: ${{ inputs.restore_dirs }}
+          SSH_HOST_VALUE: ${{ secrets.SSH_HOST }}
         run: |
+          set -euo pipefail
           echo "DEPLOY_PHASE=restore_server_dirs" >> "$GITHUB_ENV"
-          ssh -i ~/.ssh/key.pem -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes root@${{ secrets.SSH_HOST }} bash -s <<'REMOTE'
+          LOCK_OWNER="${GITHUB_REPOSITORY##*/}@${GITHUB_SHA:0:7}#run-${GITHUB_RUN_ID:-manual}:restore-dirs"
+          printf -v q_lock '%q' "$HOST_LOCK_PATH"
+          printf -v q_wait '%q' "$HOST_LOCK_WAIT_SECONDS"
+          printf -v q_owner '%q' "$LOCK_OWNER"
+          printf -v q_webroot '%q' "$WEBROOT_VALUE"
+          printf -v q_dirs '%q' "$RESTORE_DIRS_VALUE"
+          ssh -i ~/.ssh/key.pem -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes root@"$SSH_HOST_VALUE" \
+            "HOST_LOCK_PATH=$q_lock HOST_LOCK_WAIT_SECONDS=$q_wait HOST_LOCK_OWNER=$q_owner WEBROOT=$q_webroot RESTORE_DIRS=$q_dirs bash -s" <<'REMOTE'
             set -euo pipefail
-            WEBROOT="${{ inputs.webroot }}"
-            IFS=',' read -ra DIRS <<< "${{ inputs.restore_dirs }}"
-            for d in "${DIRS[@]}"; do
-              d=$(echo "$d" | xargs)
-              if [ -d "${WEBROOT}.prev/$d" ]; then
-                cp -r "${WEBROOT}.prev/$d" "${WEBROOT}/$d"
-                echo "  Restored: $d"
+            if [ -n "${HOST_LOCK_PATH:-}" ]; then
+              case "$HOST_LOCK_PATH" in
+                *.lock) HOST_LOCK_META="${HOST_LOCK_PATH%.lock}.meta" ;;
+                *) HOST_LOCK_META="${HOST_LOCK_PATH}.meta" ;;
+              esac
+              WAIT_SECS="${HOST_LOCK_WAIT_SECONDS:-300}"
+              case "$WAIT_SECS" in
+                ''|*[!0-9]*)
+                  echo "[host-lock] ERROR: host_lock_wait_seconds must be a non-negative integer (got: $WAIT_SECS)" >&2
+                  exit 2
+                  ;;
+              esac
+              mkdir -p "$(dirname "$HOST_LOCK_PATH")"
+              exec 8>"$HOST_LOCK_PATH"
+              if ! flock -w "$WAIT_SECS" 8; then
+                echo "[host-lock] ERROR: timed out after ${WAIT_SECS}s waiting for ${HOST_LOCK_PATH}" >&2
+                if [ -r "$HOST_LOCK_META" ]; then
+                  echo "[host-lock] current lock holder:" >&2
+                  cat "$HOST_LOCK_META" >&2 || true
+                fi
+                exit 1
               fi
-            done
+              trap 'rm -f "$HOST_LOCK_META"' EXIT
+              printf 'owner=%s\npid=%s\nacquired_at=%s\n' \
+                "${HOST_LOCK_OWNER:-deploy}" "$$" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$HOST_LOCK_META"
+              export HOST_LOCK_HELD_PATH="$HOST_LOCK_PATH"
+            fi
+            (
+              set -euo pipefail
+              IFS=',' read -ra DIRS <<< "$RESTORE_DIRS"
+              for d in "${DIRS[@]}"; do
+                d=$(echo "$d" | xargs)
+                if [ -d "${WEBROOT}.prev/$d" ]; then
+                  cp -r "${WEBROOT}.prev/$d" "${WEBROOT}/$d"
+                  echo "  Restored: $d"
+                fi
+              done
+            )
           REMOTE
 
       - name: Run post-deploy script
         if: inputs.post_deploy_script != ''
+        env:
+          HOST_LOCK_PATH: ${{ inputs.host_lock_path }}
+          HOST_LOCK_WAIT_SECONDS: ${{ inputs.host_lock_wait_seconds }}
+          SSH_HOST_VALUE: ${{ secrets.SSH_HOST }}
         run: |
+          set -euo pipefail
           echo "DEPLOY_PHASE=post_deploy_script" >> "$GITHUB_ENV"
-          ssh -i ~/.ssh/key.pem -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes root@${{ secrets.SSH_HOST }} bash -s <<'REMOTE'
+          LOCK_OWNER="${GITHUB_REPOSITORY##*/}@${GITHUB_SHA:0:7}#run-${GITHUB_RUN_ID:-manual}:post-deploy"
+          printf -v q_lock '%q' "$HOST_LOCK_PATH"
+          printf -v q_wait '%q' "$HOST_LOCK_WAIT_SECONDS"
+          printf -v q_owner '%q' "$LOCK_OWNER"
+          ssh -i ~/.ssh/key.pem -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes root@"$SSH_HOST_VALUE" \
+            "HOST_LOCK_PATH=$q_lock HOST_LOCK_WAIT_SECONDS=$q_wait HOST_LOCK_OWNER=$q_owner bash -s" <<'REMOTE'
             set -euo pipefail
-            ${{ inputs.post_deploy_script }}
+            if [ -n "${HOST_LOCK_PATH:-}" ]; then
+              case "$HOST_LOCK_PATH" in
+                *.lock) HOST_LOCK_META="${HOST_LOCK_PATH%.lock}.meta" ;;
+                *) HOST_LOCK_META="${HOST_LOCK_PATH}.meta" ;;
+              esac
+              WAIT_SECS="${HOST_LOCK_WAIT_SECONDS:-300}"
+              case "$WAIT_SECS" in
+                ''|*[!0-9]*)
+                  echo "[host-lock] ERROR: host_lock_wait_seconds must be a non-negative integer (got: $WAIT_SECS)" >&2
+                  exit 2
+                  ;;
+              esac
+              mkdir -p "$(dirname "$HOST_LOCK_PATH")"
+              exec 8>"$HOST_LOCK_PATH"
+              if ! flock -w "$WAIT_SECS" 8; then
+                echo "[host-lock] ERROR: timed out after ${WAIT_SECS}s waiting for ${HOST_LOCK_PATH}" >&2
+                if [ -r "$HOST_LOCK_META" ]; then
+                  echo "[host-lock] current lock holder:" >&2
+                  cat "$HOST_LOCK_META" >&2 || true
+                fi
+                exit 1
+              fi
+              trap 'rm -f "$HOST_LOCK_META"' EXIT
+              printf 'owner=%s\npid=%s\nacquired_at=%s\n' \
+                "${HOST_LOCK_OWNER:-deploy}" "$$" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$HOST_LOCK_META"
+              export HOST_LOCK_HELD_PATH="$HOST_LOCK_PATH"
+            fi
+            (
+              set -euo pipefail
+              ${{ inputs.post_deploy_script }}
+            )
           REMOTE
 
       - name: Auto version tag
