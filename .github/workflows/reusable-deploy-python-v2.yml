@@ -194,7 +194,7 @@ on:
         description: "Whether to create and push an auto-incremented version tag after successful deploy"
         required: false
         type: boolean
-        default: false
+        default: true
       tag_prefix:
         description: "Tag prefix used when auto_tag is true"
         required: false
@@ -1274,7 +1274,15 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
 
-          LATEST="$(git tag -l "${TAG_PREFIX_VALUE}*" --sort=-version:refname | head -1)"
+          LATEST=""
+          while IFS= read -r candidate; do
+            version="${candidate#"$TAG_PREFIX_VALUE"}"
+            if [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              LATEST="$candidate"
+              break
+            fi
+          done < <(git tag -l "${TAG_PREFIX_VALUE}[0-9]*.[0-9]*.[0-9]*" --sort=-version:refname)
+
           if [ -z "$LATEST" ]; then
             NEXT="${TAG_PREFIX_VALUE}0.1.0"
           else
@@ -1282,7 +1290,7 @@ jobs:
             MAJOR="$(echo "$VERSION" | cut -d. -f1)"
             MINOR="$(echo "$VERSION" | cut -d. -f2)"
             PATCH="$(echo "$VERSION" | cut -d. -f3)"
-            NEXT="${TAG_PREFIX_VALUE}${MAJOR}.${MINOR}.$((PATCH + 1))"
+            NEXT="${TAG_PREFIX_VALUE}${MAJOR}.${MINOR}.$((10#$PATCH + 1))"
           fi
 
           SUBJECT="$(git log -1 --format=%s)"

@@ -106,6 +106,42 @@ def _find_remote_block(workflow_name: str, step_name: str, occurrence: int = 0) 
     return matches[occurrence]
 
 
+def _extract_step_run_block(workflow_name: str, step_name: str) -> str:
+    """Extract the `run: |` literal block for a named workflow step."""
+    lines = (WORKFLOWS / workflow_name).read_text(encoding="utf-8").splitlines()
+    i = 0
+    while i < len(lines):
+        step_match = re.match(r"^(\s*)- name:\s*(.+)$", lines[i])
+        if step_match and step_match.group(2).strip() == step_name:
+            i += 1
+            while i < len(lines):
+                if re.match(r"^\s*- name:\s*", lines[i]):
+                    break
+                run_match = re.match(r"^(\s*)run:\s*\|\s*$", lines[i])
+                if run_match:
+                    base_indent = len(run_match.group(1))
+                    i += 1
+                    body_lines: list[str] = []
+                    block_indent: int | None = None
+                    while i < len(lines):
+                        line = lines[i]
+                        if line.strip() == "":
+                            body_lines.append("")
+                            i += 1
+                            continue
+                        lead = len(line) - len(line.lstrip(" "))
+                        if lead <= base_indent:
+                            break
+                        if block_indent is None:
+                            block_indent = lead
+                        body_lines.append(line[block_indent:] if len(line) >= block_indent else line)
+                        i += 1
+                    return "\n".join(body_lines) + "\n"
+                i += 1
+        i += 1
+    raise AssertionError(f"Step {step_name!r} with run: | not found in {workflow_name}")
+
+
 class V2WorkflowContractTests(unittest.TestCase):
     def test_v2_workflows_enforce_concurrency_ssh_pinning_non_root_and_host_lock(self) -> None:
         for filename in V2_WORKFLOW_FILES:
@@ -597,6 +633,98 @@ class V2WorkflowBehaviorTests(unittest.TestCase):
             )
             self.assertNotEqual(res_bad.returncode, 0)
             self.assertIn("invalid target_release", res_bad.stderr)
+
+
+    def test_v2_deploy_workflows_default_auto_tag_true_and_ignore_non_semver_tags(self) -> None:
+        deploy_files = (
+            "reusable-deploy-python-v2.yml",
+            "reusable-deploy-nextjs-v2.yml",
+        )
+        for filename in deploy_files:
+            text = (WORKFLOWS / filename).read_text(encoding="utf-8")
+            with self.subTest(workflow=filename):
+                self.assertRegex(
+                    text,
+                    r"auto_tag:\s*\n\s*description:[^\n]+\n\s*required:\s*false\n\s*type:\s*boolean\n\s*default:\s*true",
+                )
+                script = _extract_step_run_block(filename, "Auto version tag")
+                syntax = subprocess.run(["bash", "-n"], input=script, text=True, capture_output=True)
+                self.assertEqual(syntax.returncode, 0, f"{filename} auto_tag bash -n failed: {syntax.stderr}")
+
+                with tempfile.TemporaryDirectory(prefix="v2-autotag-") as td:
+                    tmp = Path(td)
+                    remote = tmp / "origin.git"
+                    repo = tmp / "work"
+                    env_file = tmp / "github_env"
+                    summary_file = tmp / "github_step_summary"
+                    env_file.write_text("", encoding="utf-8")
+                    summary_file.write_text("", encoding="utf-8")
+
+                    subprocess.run(["git", "init", "--bare", str(remote)], check=True, capture_output=True)
+                    subprocess.run(["git", "init", str(repo)], check=True, capture_output=True)
+                    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test Bot"], check=True)
+                    subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.com"], check=True)
+                    subprocess.run(["git", "-C", str(repo), "remote", "add", "origin", str(remote)], check=True)
+                    (repo / "README.md").write_text("hello\n", encoding="utf-8")
+                    subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True)
+                    subprocess.run(["git", "-C", str(repo), "commit", "-m", "initial commit"], check=True, capture_output=True)
+
+                    # Seed only non-semver tags: auto_tag must ignore them and start at v0.1.0.
+                    for non_semver in ("vnext", "v2-backup", "v1.0.0-rc1", "backup/20260101"):
+                        subprocess.run(["git", "-C", str(repo), "tag", non_semver], check=True)
+
+                    base_env = {
+                        **os.environ,
+                        "GITHUB_ENV": str(env_file),
+                        "GITHUB_STEP_SUMMARY": str(summary_file),
+                        "TAG_PREFIX_VALUE": "v",
+                    }
+                    res1 = subprocess.run(
+                        ["bash", "-s"],
+                        input=script,
+                        cwd=str(repo),
+                        text=True,
+                        capture_output=True,
+                        env=base_env,
+                    )
+                    self.assertEqual(res1.returncode, 0, res1.stdout + res1.stderr)
+                    tags1 = subprocess.check_output(
+                        ["git", "--git-dir", str(remote), "tag", "-l"], text=True
+                    ).splitlines()
+                    self.assertIn("v0.1.0", tags1)
+
+                    # Seed higher semver and prerelease tags; must increment strictly from v0.2.10 -> v0.2.11.
+                    for tag in ("v0.2.9", "v0.2.10", "v0.2.11-beta.1", "v99-draft"):
+                        subprocess.run(["git", "-C", str(repo), "tag", tag], check=True)
+                    res2 = subprocess.run(
+                        ["bash", "-s"],
+                        input=script,
+                        cwd=str(repo),
+                        text=True,
+                        capture_output=True,
+                        env=base_env,
+                    )
+                    self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr)
+                    tags2 = subprocess.check_output(
+                        ["git", "--git-dir", str(remote), "tag", "-l"], text=True
+                    ).splitlines()
+                    self.assertIn("v0.2.11", tags2)
+
+                    # Custom prefix with zero-padded patch must parse base-10 safely (08 -> 9).
+                    subprocess.run(["git", "-C", str(repo), "tag", "rel-v1.0.08"], check=True)
+                    res3 = subprocess.run(
+                        ["bash", "-s"],
+                        input=script,
+                        cwd=str(repo),
+                        text=True,
+                        capture_output=True,
+                        env={**base_env, "TAG_PREFIX_VALUE": "rel-v"},
+                    )
+                    self.assertEqual(res3.returncode, 0, res3.stdout + res3.stderr)
+                    tags3 = subprocess.check_output(
+                        ["git", "--git-dir", str(remote), "tag", "-l"], text=True
+                    ).splitlines()
+                    self.assertIn("rel-v1.0.9", tags3)
 
 
 if __name__ == "__main__":
