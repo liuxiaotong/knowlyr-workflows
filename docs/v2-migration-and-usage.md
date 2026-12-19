@@ -67,6 +67,10 @@ ssh-keyscan -t ed25519 -p 22 <host-or-ip>
 ## 2. Caller Templates
 
 > Pin callers to an immutable tag (`@v2.0.0`) or full commit SHA (`@<40-char-sha>`). When pinning by commit SHA, also pass `workflows_ref: <40-char-sha>` so helper scripts match the exact workflow revision.
+>
+> **Important — Avoid Caller Top-Level `concurrency:` Deadlock**: All v2 reusable workflows already declare job-level `concurrency` with `cancel-in-progress: false` (keyed by `with.concurrency_group` or the default `deploy-<environment>-<repository>-<service_name>`). **Do NOT declare a top-level `concurrency:` block in your caller workflow that reuses the same group name** — GitHub Actions will immediately deadlock the run at 0s (`steps: []`) because the outer workflow run holds the concurrency lock that the called reusable job tries to acquire. Instead, omit top-level `concurrency:` in the caller and pass the same `with.concurrency_group` to both `deploy.yml` and `rollback-prod.yml`.
+>
+> **Optional LLM Release Note Summarization**: If you pass `RELEASE_NOTE_LLM_API_KEY`, configure an OpenAI-compatible `http(s)://` endpoint via `with.release_note_llm_base_url` or repository variable `vars.RELEASE_NOTE_LLM_BASE_URL` (or `RELEASE_NOTE_LLM_DEFAULT_BASE_URL` / `OPENAI_BASE_URL` / `LLM_PROXY_BASE_URL` when invoking `write_report.py` directly). If the base URL is unset, blank, or invalid, `write_report.py` safely skips LLM summarization and falls back to commit body / commit subject release notes without failing the deploy report step.
 
 ### A. Python Service (`deploy.yml` — merge to `main` auto-deploy)
 
@@ -78,16 +82,13 @@ on:
     branches: [main]
   workflow_dispatch:
 
-concurrency:
-  group: deploy-prod-my-api
-  cancel-in-progress: false
-
 jobs:
   deploy:
     uses: liuxiaotong/knowlyr-workflows/.github/workflows/reusable-deploy-python-v2.yml@v2.0.0
     with:
       environment: production
       summary_subject: My API
+      concurrency_group: deploy-prod-my-api
       app_dir: /srv/my-api
       service_name: my-api.service
       deploy_user: deploy
@@ -106,6 +107,8 @@ jobs:
       keep_releases: 5
       rollback_workflow_file: rollback-prod.yml
       rollback_confirm_token: ROLLBACK-MY-API
+      # Optional: configure if passing RELEASE_NOTE_LLM_API_KEY
+      # release_note_llm_base_url: https://llm.example.com/v1
       notify_feishu: true
     secrets:
       SSH_KEY: ${{ secrets.SSH_KEY }}
@@ -125,16 +128,13 @@ on:
     branches: [main]
   workflow_dispatch:
 
-concurrency:
-  group: deploy-prod-my-web
-  cancel-in-progress: false
-
 jobs:
   deploy:
     uses: liuxiaotong/knowlyr-workflows/.github/workflows/reusable-deploy-nextjs-v2.yml@v2.0.0
     with:
       environment: production
       summary_subject: My Web App
+      concurrency_group: deploy-prod-my-web
       deploy_strategy: blue-green
       app_dir: /srv/my-web
       service_name: my-web
@@ -192,6 +192,7 @@ jobs:
     with:
       environment: production
       summary_subject: My API
+      concurrency_group: deploy-prod-my-api
       deploy_strategy: release-symlink # or blue-green for Next.js dual-slot
       app_dir: /srv/my-api
       service_name: my-api.service

@@ -7,6 +7,7 @@ import os
 import re
 import subprocess
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
@@ -267,6 +268,21 @@ def release_context(range_expr: str) -> str:
     )
 
 
+def resolve_llm_base_url() -> str:
+    raw = (
+        os.getenv("RELEASE_NOTE_LLM_BASE_URL", "").strip()
+        or os.getenv("RELEASE_NOTE_LLM_DEFAULT_BASE_URL", "").strip()
+        or os.getenv("OPENAI_BASE_URL", "").strip()
+        or os.getenv("LLM_PROXY_BASE_URL", "").strip()
+    ).rstrip("/")
+    if not raw:
+        return ""
+    parsed = urllib.parse.urlparse(raw)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        return ""
+    return raw
+
+
 def llm_release_note(context: str, subject: str) -> str:
     api_key = (
         os.getenv("RELEASE_NOTE_LLM_API_KEY", "").strip()
@@ -277,7 +293,10 @@ def llm_release_note(context: str, subject: str) -> str:
     )
     if not api_key:
         return ""
-    base_url = os.getenv("RELEASE_NOTE_LLM_BASE_URL", "https://sentinel.knowlyr.com/v1").strip().rstrip("/")
+    base_url = resolve_llm_base_url()
+    if not base_url:
+        print("LLM release note skipped: RELEASE_NOTE_LLM_BASE_URL is empty or invalid")
+        return ""
     model = os.getenv("RELEASE_NOTE_LLM_MODEL", "gpt-5.5").strip() or "gpt-5.5"
     payload = {
         "model": model,
@@ -294,16 +313,16 @@ def llm_release_note(context: str, subject: str) -> str:
         ],
         "max_tokens": 120,
     }
-    request = urllib.request.Request(
-        f"{base_url}/chat/completions",
-        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-        method="POST",
-        headers={"Content-Type": "application/json; charset=utf-8", "Authorization": f"Bearer {api_key}"},
-    )
     try:
+        request = urllib.request.Request(
+            f"{base_url}/chat/completions",
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            method="POST",
+            headers={"Content-Type": "application/json; charset=utf-8", "Authorization": f"Bearer {api_key}"},
+        )
         with urllib.request.urlopen(request, timeout=20) as response:
             result = json.loads(response.read().decode("utf-8"))
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, Exception) as exc:  # noqa: BLE001
+    except (ValueError, urllib.error.URLError, TimeoutError, json.JSONDecodeError, Exception) as exc:  # noqa: BLE001
         print(f"LLM release note skipped: {exc}")
         return ""
     choices = result.get("choices") or []

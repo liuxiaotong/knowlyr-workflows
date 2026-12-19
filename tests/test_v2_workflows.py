@@ -158,6 +158,11 @@ class V2WorkflowContractTests(unittest.TestCase):
                 self.assertNotIn("open.feishu.cn/open-apis/bot/v2/hook/", text)
                 self.assertNotIn("hooks.slack.com/", text)
 
+        doc_text = (ROOT / "docs" / "v2-migration-and-usage.md").read_text(encoding="utf-8")
+        self.assertIn("Deadlock", doc_text)
+        self.assertIn("with.concurrency_group", doc_text)
+        self.assertNotRegex(doc_text, r"(?m)^concurrency:\s*$")
+
     def test_all_v2_remote_blocks_pass_bash_syntax_check(self) -> None:
         for filename in V2_WORKFLOW_FILES:
             text = (WORKFLOWS / filename).read_text(encoding="utf-8")

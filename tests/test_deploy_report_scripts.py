@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import subprocess
@@ -18,6 +19,11 @@ spec = importlib.util.spec_from_file_location("notify_report", NOTIFY_REPORT)
 notify_report = importlib.util.module_from_spec(spec)
 assert spec and spec.loader
 spec.loader.exec_module(notify_report)
+
+write_spec = importlib.util.spec_from_file_location("write_report", WRITE_REPORT)
+write_report = importlib.util.module_from_spec(write_spec)
+assert write_spec and write_spec.loader
+write_spec.loader.exec_module(write_report)
 
 
 class DeployReportScriptTests(unittest.TestCase):
@@ -467,6 +473,95 @@ class DeployReportScriptTests(unittest.TestCase):
             # Empty ANTGATHER_ENV_PATH must not fall back to legacy path.
             self.assertEqual(antgather["status"], "skipped")
             self.assertEqual(antgather["env_path"], "")
+
+    def test_write_report_skips_llm_gracefully_when_base_url_empty_or_invalid(self) -> None:
+        # Ensure LLM base URL resolution never hardcodes any default endpoint URL.
+        llm_src = inspect.getsource(write_report.resolve_llm_base_url) + inspect.getsource(write_report.llm_release_note)
+        self.assertNotIn("http://", llm_src)
+        self.assertNotIn("https://", llm_src)
+
+        # Unit-test resolve_llm_base_url fallback order and validation.
+        saved = {
+            key: os.environ.get(key)
+            for key in (
+                "RELEASE_NOTE_LLM_BASE_URL",
+                "RELEASE_NOTE_LLM_DEFAULT_BASE_URL",
+                "OPENAI_BASE_URL",
+                "LLM_PROXY_BASE_URL",
+            )
+        }
+        try:
+            for key in saved:
+                os.environ.pop(key, None)
+            self.assertEqual(write_report.resolve_llm_base_url(), "")
+
+            os.environ["RELEASE_NOTE_LLM_BASE_URL"] = "   "
+            self.assertEqual(write_report.resolve_llm_base_url(), "")
+
+            os.environ["RELEASE_NOTE_LLM_BASE_URL"] = "not-a-valid-url"
+            self.assertEqual(write_report.resolve_llm_base_url(), "")
+
+            os.environ["RELEASE_NOTE_LLM_BASE_URL"] = "/relative/path"
+            self.assertEqual(write_report.resolve_llm_base_url(), "")
+
+            os.environ["RELEASE_NOTE_LLM_BASE_URL"] = ""
+            os.environ["RELEASE_NOTE_LLM_DEFAULT_BASE_URL"] = "https://llm.example.invalid/v1/"
+            self.assertEqual(write_report.resolve_llm_base_url(), "https://llm.example.invalid/v1")
+
+            os.environ["RELEASE_NOTE_LLM_DEFAULT_BASE_URL"] = ""
+            os.environ["OPENAI_BASE_URL"] = "https://openai.example.invalid/v1/"
+            self.assertEqual(write_report.resolve_llm_base_url(), "https://openai.example.invalid/v1")
+        finally:
+            for key, val in saved.items():
+                if val is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = val
+
+        # End-to-end subprocess check: API key set + empty/invalid base URL must NOT crash write_report.py.
+        for bad_base_url in ("", "   ", "invalid-scheme://", "/chat"):
+            with self.subTest(bad_base_url=bad_base_url), tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                env = {
+                    **os.environ,
+                    "GITHUB_REPOSITORY": "example-org/sample-api",
+                    "GITHUB_SHA": "abcdef0123456789",
+                    "GITHUB_RUN_ID": "42",
+                    "GITHUB_REF_NAME": "main",
+                    "RELEASE_NOTE_LLM_API_KEY": "synthetic-test-key",
+                    "RELEASE_NOTE_LLM_BASE_URL": bad_base_url,
+                }
+                for key in (
+                    "DEPLOY_RELEASE_NOTE",
+                    "RELEASE_NOTE",
+                    "MANUAL_RELEASE_NOTE",
+                    "RELEASE_NOTE_LLM_DEFAULT_BASE_URL",
+                    "OPENAI_BASE_URL",
+                    "LLM_PROXY_BASE_URL",
+                ):
+                    env.pop(key, None)
+                res = subprocess.run(
+                    [
+                        sys.executable,
+                        str(WRITE_REPORT),
+                        "--output-dir",
+                        str(tmp_path / "artifacts"),
+                        "--status",
+                        "success",
+                        "--environment",
+                        "production",
+                        "--subject",
+                        "Sample API",
+                    ],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                )
+                self.assertIn("LLM release note skipped", res.stdout)
+                report = json.loads((tmp_path / "artifacts" / "deploy-report.json").read_text(encoding="utf-8"))
+                self.assertNotEqual(report["release_note_source"], "llm")
+                self.assertTrue(report["release_note"])
 
 
 if __name__ == "__main__":
