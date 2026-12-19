@@ -151,9 +151,10 @@ class HostLockWorkflowTests(unittest.TestCase):
                 "${{ inputs.post_deploy_script }}",
                 f'touch "{started_flag}"; echo "holder-in" >> "{events_log}"; sleep 1.2; echo "holder-out" >> "{events_log}"',
             )
+            holder_file = tmp / "holder.sh"
+            holder_file.write_text(holder_script, encoding="utf-8")
             holder = subprocess.Popen(
-                ["bash", "-s"],
-                stdin=subprocess.PIPE,
+                ["bash", str(holder_file)],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -164,58 +165,59 @@ class HostLockWorkflowTests(unittest.TestCase):
                     "HOST_LOCK_OWNER": "svc-a@1111111#run-1",
                 },
             )
-            assert holder.stdin is not None
-            holder.stdin.write(holder_script)
-            holder.stdin.close()
+            try:
+                for _ in range(50):
+                    if started_flag.exists():
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(started_flag.exists(), "holder did not acquire lock")
+                self.assertTrue(meta_file.exists(), "holder did not write .meta file")
+                self.assertIn("owner=svc-a@1111111#run-1", meta_file.read_text(encoding="utf-8"))
 
-            for _ in range(50):
-                if started_flag.exists():
-                    break
-                time.sleep(0.05)
-            self.assertTrue(started_flag.exists(), "holder did not acquire lock")
-            self.assertTrue(meta_file.exists(), "holder did not write .meta file")
-            self.assertIn("owner=svc-a@1111111#run-1", meta_file.read_text(encoding="utf-8"))
+                # Short timeout contender fails closed and prints holder metadata.
+                timeout_script = post_block.replace(
+                    "${{ inputs.post_deploy_script }}", f'echo "should-not-run" >> "{events_log}"'
+                )
+                res_timeout = subprocess.run(
+                    ["bash", "-s"],
+                    input=timeout_script,
+                    text=True,
+                    capture_output=True,
+                    env={
+                        **env_base,
+                        "HOST_LOCK_PATH": str(lock_file),
+                        "HOST_LOCK_WAIT_SECONDS": "0",
+                        "HOST_LOCK_OWNER": "svc-b@2222222#run-2",
+                    },
+                )
+                self.assertNotEqual(res_timeout.returncode, 0)
+                self.assertIn("timed out", res_timeout.stderr)
+                self.assertIn("owner=svc-a@1111111#run-1", res_timeout.stderr)
 
-            # Short timeout contender fails closed and prints holder metadata.
-            timeout_script = post_block.replace(
-                "${{ inputs.post_deploy_script }}", f'echo "should-not-run" >> "{events_log}"'
-            )
-            res_timeout = subprocess.run(
-                ["bash", "-s"],
-                input=timeout_script,
-                text=True,
-                capture_output=True,
-                env={
-                    **env_base,
-                    "HOST_LOCK_PATH": str(lock_file),
-                    "HOST_LOCK_WAIT_SECONDS": "0",
-                    "HOST_LOCK_OWNER": "svc-b@2222222#run-2",
-                },
-            )
-            self.assertNotEqual(res_timeout.returncode, 0)
-            self.assertIn("timed out", res_timeout.stderr)
-            self.assertIn("owner=svc-a@1111111#run-1", res_timeout.stderr)
-
-            # Queued contender waits for holder to finish, then runs after holder-out.
-            queued_script = post_block.replace(
-                "${{ inputs.post_deploy_script }}",
-                f'echo "queued-in:$HOST_LOCK_HELD_PATH" >> "{events_log}"',
-            )
-            res_queued = subprocess.run(
-                ["bash", "-s"],
-                input=queued_script,
-                text=True,
-                capture_output=True,
-                env={
-                    **env_base,
-                    "HOST_LOCK_PATH": str(lock_file),
-                    "HOST_LOCK_WAIT_SECONDS": "5",
-                    "HOST_LOCK_OWNER": "svc-c@3333333#run-3",
-                },
-            )
-            holder_out, holder_err = holder.communicate(timeout=10)
-            self.assertEqual(holder.returncode, 0, holder_out + holder_err)
-            self.assertEqual(res_queued.returncode, 0, res_queued.stderr)
+                # Queued contender waits for holder to finish, then runs after holder-out.
+                queued_script = post_block.replace(
+                    "${{ inputs.post_deploy_script }}",
+                    f'echo "queued-in:$HOST_LOCK_HELD_PATH" >> "{events_log}"',
+                )
+                res_queued = subprocess.run(
+                    ["bash", "-s"],
+                    input=queued_script,
+                    text=True,
+                    capture_output=True,
+                    env={
+                        **env_base,
+                        "HOST_LOCK_PATH": str(lock_file),
+                        "HOST_LOCK_WAIT_SECONDS": "5",
+                        "HOST_LOCK_OWNER": "svc-c@3333333#run-3",
+                    },
+                )
+                holder_out, holder_err = holder.communicate(timeout=10)
+                self.assertEqual(holder.returncode, 0, holder_out + holder_err)
+                self.assertEqual(res_queued.returncode, 0, res_queued.stderr)
+            finally:
+                if holder.poll() is None:
+                    holder.terminate()
+                    holder.wait(timeout=5)
             self.assertFalse(meta_file.exists(), ".meta should be removed after lock release")
 
             events = events_log.read_text(encoding="utf-8").splitlines()
