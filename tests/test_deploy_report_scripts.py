@@ -222,6 +222,252 @@ class DeployReportScriptTests(unittest.TestCase):
         self.assertIn("smoke: 上线后检查通过（HTTP 200）", text)
         self.assertNotIn("墨言回执", text)
 
+    def test_write_report_v2_fields_and_event_pr_detection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            smoke_path = tmp_path / "release-smoke.json"
+            smoke_path.write_text(
+                json.dumps(
+                    {
+                        "status": "success",
+                        "observed_status": 200,
+                        "summary": "本地验活通过（HTTP 200）；公网验活通过（HTTP 200）",
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            event_path = tmp_path / "event.json"
+            event_path.write_text(
+                json.dumps(
+                    {
+                        "pull_request": {
+                            "number": 42,
+                            "html_url": "https://github.com/example-org/sample-api/pull/42",
+                            "title": "feat: add health endpoint",
+                        }
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            env = {
+                **os.environ,
+                "GITHUB_REPOSITORY": "example-org/sample-api",
+                "GITHUB_SHA": "1122334455667788",
+                "GITHUB_SERVER_URL": "https://github.com",
+                "GITHUB_RUN_ID": "98765",
+                "GITHUB_REF_NAME": "main",
+                "GITHUB_EVENT_NAME": "push",
+                "GITHUB_ACTOR": "octocat",
+                "GITHUB_EVENT_PATH": str(event_path),
+                "DEPLOY_RELEASE_NOTE": "新增标准化健康检查接口与只读指标探针",
+            }
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(WRITE_REPORT),
+                    "--output-dir",
+                    str(tmp_path / "artifacts"),
+                    "--status",
+                    "success",
+                    "--action",
+                    "deploy",
+                    "--environment",
+                    "prod",
+                    "--duration-seconds",
+                    "75",
+                    "--deploy-mode",
+                    "release-symlink",
+                    "--release-id",
+                    "20261219T093000Z-1122334",
+                    "--previous-release",
+                    "20261218T080000Z-0000aaa",
+                    "--backup-summary",
+                    "SQLite 热备已完成（app-release-20261219T093000Z-1122334.db.gz）",
+                    "--rollback-command",
+                    "gh workflow run rollback-prod.yml -R example-org/sample-api -f target_release=20261218T080000Z-0000aaa -f confirm=ROLLBACK-SAMPLE-API",
+                    "--rollback-url",
+                    "https://github.com/example-org/sample-api/actions/workflows/rollback-prod.yml",
+                    "--subject",
+                    "Sample API",
+                    "--public-url",
+                    "https://api.example.com",
+                    "--health-url",
+                    "http://127.0.0.1:8000/healthz",
+                    "--service-name",
+                    "sample-api.service",
+                    "--target-path",
+                    "/srv/sample-api",
+                    "--phase",
+                    "completed",
+                    "--rollback-attempted",
+                    "false",
+                    "--rollback-result",
+                    "available_if_needed",
+                    "--smoke-file",
+                    str(smoke_path),
+                ],
+                check=True,
+                env=env,
+            )
+
+            report = json.loads((tmp_path / "artifacts" / "deploy-report.json").read_text(encoding="utf-8"))
+            self.assertEqual(report["schema_version"], 2)
+            self.assertEqual(report["environment"], "production")
+            self.assertEqual(report["environment_label"], "PROD")
+            self.assertEqual(report["actor"], "octocat")
+            self.assertEqual(report["pr_number"], "42")
+            self.assertEqual(report["pr_url"], "https://github.com/example-org/sample-api/pull/42")
+            self.assertEqual(report["duration_seconds"], 75)
+            self.assertEqual(report["duration_text"], "1m 15s")
+            self.assertEqual(report["deploy_mode"], "release-symlink")
+            self.assertIn("【PROD 发布✅】Sample API 已上线", report["feishu_text"])
+            self.assertIn("actor: octocat", report["feishu_text"])
+            self.assertIn("duration: 1m 15s", report["feishu_text"])
+            self.assertIn("rollback_cmd: gh workflow run rollback-prod.yml", report["feishu_text"])
+            self.assertIn("一键回滚命令", report["summary_markdown"])
+
+            feishu_card = notify_report.build_feishu_card(report)
+            self.assertEqual(feishu_card["header"]["template"], "green")
+            self.assertEqual(feishu_card["header"]["title"]["content"], "【PROD 发布✅】Sample API 已上线")
+            card_blob = json.dumps(feishu_card, ensure_ascii=False)
+            self.assertIn("`PROD`", card_blob)
+            self.assertIn("PR #42", card_blob)
+            self.assertIn("@octocat", card_blob)
+            self.assertIn("耗时 1m 15s", card_blob)
+            self.assertIn("SQLite 热备已完成", card_blob)
+            self.assertIn("一键回滚", card_blob)
+            self.assertIn("rollback-prod.yml", card_blob)
+
+            antgather_card = notify_report.build_antgather_receipt_card(report)
+            self.assertEqual(antgather_card["environment"], "PROD")
+            self.assertIn("[PROD]", antgather_card["subtitle"])
+            self.assertEqual(antgather_card["rollback_url"], report["rollback_url"])
+
+    def test_write_report_failure_with_error_excerpt_and_rollback_titles(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            excerpt_file = tmp_path / "error.txt"
+            excerpt_file.write_text("\x1b[31mERROR: health check HTTP 502\x1b[0m\n", encoding="utf-8")
+            env = {
+                **os.environ,
+                "GITHUB_REPOSITORY": "example-org/sample-api",
+                "GITHUB_SHA": "deadbeef12345678",
+                "GITHUB_RUN_ID": "555",
+                "GITHUB_REF_NAME": "main",
+                "GITHUB_ACTOR": "octocat",
+                "DEPLOY_RELEASE_NOTE": "更新路由健康检查逻辑",
+            }
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(WRITE_REPORT),
+                    "--output-dir",
+                    str(tmp_path / "artifacts"),
+                    "--status",
+                    "failure",
+                    "--environment",
+                    "production",
+                    "--subject",
+                    "Sample API",
+                    "--phase",
+                    "health_check",
+                    "--rollback-attempted",
+                    "true",
+                    "--rollback-result",
+                    "success",
+                    "--error-excerpt-file",
+                    str(excerpt_file),
+                ],
+                check=True,
+                env=env,
+            )
+            report = json.loads((tmp_path / "artifacts" / "deploy-report.json").read_text(encoding="utf-8"))
+            self.assertEqual(report["error_excerpt"], "ERROR: health check HTTP 502")
+            card = notify_report.build_feishu_card(report)
+            self.assertEqual(card["header"]["template"], "red")
+            self.assertEqual(card["header"]["title"]["content"], "【PROD 发布❌ 已自动回滚】Sample API")
+            self.assertIn("ERROR: health check HTTP 502", json.dumps(card, ensure_ascii=False))
+
+            failed_rb = {**report, "rollback_result": "failed"}
+            self.assertEqual(
+                notify_report.build_feishu_card(failed_rb)["header"]["title"]["content"],
+                "【PROD 发布🚨 回滚失败需人工介入】Sample API",
+            )
+
+            rb_action = {
+                **report,
+                "action": "rollback",
+                "status": "success",
+            }
+            self.assertEqual(
+                notify_report.build_feishu_card(rb_action)["header"]["title"]["content"],
+                "【PROD 回滚✅】Sample API 已回滚",
+            )
+
+    def test_notify_report_feishu_webhook_dry_run_and_empty_config_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            report_path = tmp_path / "deploy-report.json"
+            report_path.write_text(
+                json.dumps(
+                    {
+                        "status": "success",
+                        "environment": "staging",
+                        "environment_label": "STAGING",
+                        "subject": "Sample Web",
+                        "sha": "abc1234",
+                        "commit_short": "abc1234",
+                        "ref_name": "main",
+                        "actor": "octocat",
+                        "duration_text": "38s",
+                        "release_note": "优化页面首屏加载性能",
+                        "smoke_summary": "蓝绿槽位 green 本地验活通过（HTTP 200）",
+                        "rollback_command": "gh workflow run rollback-prod.yml -R example-org/sample-web -f confirm=ROLLBACK-SAMPLE-WEB",
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            env = {
+                **os.environ,
+                "DEPLOY_NOTIFY_FEISHU": "true",
+                "DEPLOY_NOTIFY_ANTGATHER": "true",
+                "FEISHU_WEBHOOK_URL": "https://example.invalid/open-apis/bot/v2/hook/test-hook",
+                "FEISHU_WEBHOOK_SECRET": "synthetic-webhook-sign-key",
+                "FEISHU_CONFIG_PATH": "",
+                "ANTGATHER_ENV_PATH": "",
+            }
+            env.pop("ANTGATHER_INTERNAL_TOKEN", None)
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(NOTIFY_REPORT),
+                    "--report-json",
+                    str(report_path),
+                    "--output-dir",
+                    str(tmp_path / "out"),
+                    "--dry-run",
+                ],
+                check=True,
+                env=env,
+            )
+            combined = json.loads((tmp_path / "out" / "deploy-notifications.json").read_text(encoding="utf-8"))
+            feishu = combined["channels"]["feishu"]
+            antgather = combined["channels"]["antgather"]
+            self.assertEqual(feishu["status"], "accepted")
+            self.assertEqual(feishu["delivery_mode"], "webhook")
+            self.assertTrue(feishu["signed"])
+            self.assertEqual(feishu["card_title"], "【STAGING 发布✅】Sample Web 已上线")
+            # Ensure webhook URL / secret are never persisted into notification artifacts.
+            serialized = json.dumps(combined, ensure_ascii=False)
+            self.assertNotIn("example.invalid", serialized)
+            self.assertNotIn("synthetic-webhook-sign-key", serialized)
+            # Empty ANTGATHER_ENV_PATH must not fall back to legacy path.
+            self.assertEqual(antgather["status"], "skipped")
+            self.assertEqual(antgather["env_path"], "")
+
 
 if __name__ == "__main__":
     unittest.main()
