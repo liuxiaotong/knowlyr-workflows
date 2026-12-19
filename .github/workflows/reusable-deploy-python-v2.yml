@@ -1,0 +1,1460 @@
+name: Reusable Python Deploy v2
+
+on:
+  workflow_call:
+    inputs:
+      app_dir:
+        description: "Base deployment directory on remote host (manages releases/, shared/, backups/, and current symlink)"
+        required: true
+        type: string
+      service_name:
+        description: "Primary systemd service name"
+        required: true
+        type: string
+      health_url:
+        description: "Local HTTP health check URL queried on the target host (e.g. http://127.0.0.1:8000/healthz)"
+        required: true
+        type: string
+      environment:
+        description: "Deployment environment identifier shown in receipts (e.g. production, staging)"
+        required: false
+        type: string
+        default: "production"
+      concurrency_group:
+        description: "Optional concurrency group override (cancel-in-progress is always false)"
+        required: false
+        type: string
+        default: ""
+      summary_subject:
+        description: "Human-readable service label shown in deploy receipt"
+        required: false
+        type: string
+        default: ""
+      public_url:
+        description: "Optional public URL shown in deploy receipt"
+        required: false
+        type: string
+        default: ""
+      public_health_url:
+        description: "Optional external public HTTPS URL verified from the runner after traffic switch"
+        required: false
+        type: string
+        default: ""
+      public_health_timeout_seconds:
+        description: "Maximum seconds to poll public_health_url"
+        required: false
+        type: number
+        default: 20
+      deploy_user:
+        description: "SSH user on the target host (non-root recommended)"
+        required: false
+        type: string
+        default: "deploy"
+      ssh_port:
+        description: "SSH port on the target host"
+        required: false
+        type: number
+        default: 22
+      use_sudo_systemctl:
+        description: "Prefix systemctl calls with 'sudo -n' when deploy_user is not root"
+        required: false
+        type: boolean
+        default: true
+      python_bin:
+        description: "Python executable on the target host used for venv creation and backup helpers"
+        required: false
+        type: string
+        default: "python3"
+      venv_command:
+        description: "Optional custom command to create per-release .venv inside the release directory"
+        required: false
+        type: string
+        default: ""
+      install_command:
+        description: "Dependency install command run inside the new release .venv"
+        required: false
+        type: string
+        default: "pip install --no-cache-dir -r requirements.txt"
+      build_command:
+        description: "Optional build step executed on the runner before syncing the release"
+        required: false
+        type: string
+        default: ""
+      rsync_source:
+        description: "Local source path to sync into the remote release directory"
+        required: false
+        type: string
+        default: "./"
+      rsync_excludes:
+        description: "Comma-separated rsync exclude patterns"
+        required: false
+        type: string
+        default: ".git,.github,.env,.venv,__pycache__,.pytest_cache,.mypy_cache,.ruff_cache"
+      shared_links:
+        description: "Comma-separated paths under <app_dir>/shared/ to symlink into each release (e.g. .env,data)"
+        required: false
+        type: string
+        default: ".env"
+      env_file_path:
+        description: "Remote .env path sourced for migrations/pg_dump (defaults to <app_dir>/shared/.env then <app_dir>/.env)"
+        required: false
+        type: string
+        default: ""
+      backup_dir:
+        description: "Remote directory for pre-migration backups (defaults to <app_dir>/backups)"
+        required: false
+        type: string
+        default: ""
+      backup_keep_count:
+        description: "Maximum number of automated backups to retain per prefix"
+        required: false
+        type: number
+        default: 10
+      sqlite_backup_db_path:
+        description: "Optional remote SQLite DB path to hot-backup via sqlite3.Connection.backup() + integrity_check + gzip"
+        required: false
+        type: string
+        default: ""
+      pg_backup_dsn_env:
+        description: "Optional env var name (from env_file_path, e.g. DATABASE_URL) for pre-migration pg_dump -Fc"
+        required: false
+        type: string
+        default: ""
+      backup_command:
+        description: "Optional custom remote pre-migration backup shell command"
+        required: false
+        type: string
+        default: ""
+      pre_deploy_script:
+        description: "Optional remote shell script run inside the new release before migrations and switch"
+        required: false
+        type: string
+        default: ""
+      run_migrations:
+        description: "Whether to run migration_command inside the new release .venv before switching current symlink"
+        required: false
+        type: boolean
+        default: false
+      migration_command:
+        description: "Forward-compatible database migration command executed when run_migrations is true"
+        required: false
+        type: string
+        default: "alembic upgrade head"
+      extra_services:
+        description: "Comma-separated extra systemd services to restart under host lock"
+        required: false
+        type: string
+        default: ""
+      health_initial_delay_seconds:
+        description: "Seconds to wait after service restart before polling health_url"
+        required: false
+        type: number
+        default: 2
+      health_timeout_seconds:
+        description: "Maximum seconds to poll local health_url"
+        required: false
+        type: number
+        default: 30
+      health_interval_seconds:
+        description: "Polling interval in seconds for local health_url"
+        required: false
+        type: number
+        default: 2
+      health_expected_status:
+        description: "Expected HTTP status code from local and public health endpoints"
+        required: false
+        type: number
+        default: 200
+      health_check_command:
+        description: "Optional custom remote verification command executed after HTTP health check passes"
+        required: false
+        type: string
+        default: ""
+      post_deploy_script:
+        description: "Optional remote shell script executed under host lock after health checks pass"
+        required: false
+        type: string
+        default: ""
+      keep_releases:
+        description: "Number of recent releases to retain in <app_dir>/releases/ (minimum 2 enforced)"
+        required: false
+        type: number
+        default: 5
+      host_lock_path:
+        description: "Optional remote flock file path to serialize host-level critical sections (disabled when empty)"
+        required: false
+        type: string
+        default: ""
+      host_lock_wait_seconds:
+        description: "Maximum seconds to wait for host_lock_path before failing closed"
+        required: false
+        type: number
+        default: 300
+      auto_tag:
+        description: "Whether to create and push an auto-incremented version tag after successful deploy"
+        required: false
+        type: boolean
+        default: false
+      tag_prefix:
+        description: "Tag prefix used when auto_tag is true"
+        required: false
+        type: string
+        default: "v"
+      rollback_workflow_file:
+        description: "Caller rollback workflow filename shown in deploy receipts (empty disables hint)"
+        required: false
+        type: string
+        default: "rollback-prod.yml"
+      rollback_confirm_token:
+        description: "Optional confirmation token shown in one-click rollback command hint"
+        required: false
+        type: string
+        default: ""
+      workflows_repository:
+        description: "Public workflows repository providing scripts/deploy helper scripts"
+        required: false
+        type: string
+        default: "liuxiaotong/knowlyr-workflows"
+      workflows_ref:
+        description: "Git tag or commit SHA in workflows_repository for fetching report/notify scripts"
+        required: false
+        type: string
+        default: "v2.0.0"
+      release_note_llm_base_url:
+        description: "Optional OpenAI-compatible API base URL for release note summarization"
+        required: false
+        type: string
+        default: ""
+      release_note_llm_model:
+        description: "Optional LLM model identifier for release note summarization"
+        required: false
+        type: string
+        default: ""
+      notify_feishu:
+        description: "Send deploy receipt card to Feishu"
+        required: false
+        type: boolean
+        default: false
+      notify_dm:
+        description: "Send deploy receipt card to internal DM channel (optional)"
+        required: false
+        type: boolean
+        default: false
+      notify_feishu_config_path:
+        description: "Optional remote feishu.yaml path when delivering Feishu Open API notifications via SSH"
+        required: false
+        type: string
+        default: ""
+      notify_feishu_bot_id:
+        description: "Optional bot_id loaded from notify_feishu_config_path"
+        required: false
+        type: string
+        default: ""
+      notify_dm_env_path:
+        description: "Optional remote .env path for SSH-based internal DM notification delivery"
+        required: false
+        type: string
+        default: ""
+      notify_dm_url:
+        description: "Optional internal DM API base URL"
+        required: false
+        type: string
+        default: ""
+      notify_dm_sender_id:
+        description: "Optional internal DM sender user_id"
+        required: false
+        type: string
+        default: ""
+      notify_dm_recipient_id:
+        description: "Optional internal DM recipient user_id"
+        required: false
+        type: string
+        default: ""
+    secrets:
+      SSH_KEY:
+        required: true
+      SSH_HOST:
+        required: true
+      SSH_KNOWN_HOSTS:
+        required: true
+      RELEASE_NOTE_LLM_API_KEY:
+        required: false
+      FEISHU_WEBHOOK_URL:
+        required: false
+      FEISHU_WEBHOOK_SECRET:
+        required: false
+      FEISHU_APP_ID:
+        required: false
+      FEISHU_APP_SECRET:
+        required: false
+      FEISHU_RECEIVE_ID:
+        required: false
+      DM_INTERNAL_TOKEN:
+        required: false
+    outputs:
+      release_id:
+        description: "Deployed release identifier under <app_dir>/releases/"
+        value: ${{ jobs.deploy.outputs.release_id }}
+      previous_release:
+        description: "Previous release identifier before this deployment (empty on first release)"
+        value: ${{ jobs.deploy.outputs.previous_release }}
+      deploy_status:
+        description: "Final deployment job status"
+        value: ${{ jobs.deploy.outputs.deploy_status }}
+
+permissions:
+  contents: write
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ inputs.concurrency_group || format('deploy-{0}-{1}-{2}', inputs.environment, github.repository, inputs.service_name) }}
+      cancel-in-progress: false
+    outputs:
+      release_id: ${{ steps.init.outputs.release_id }}
+      previous_release: ${{ steps.prepare_release.outputs.previous_release }}
+      deploy_status: ${{ steps.finalize.outputs.deploy_status }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Initialize release workspace
+        id: init
+        env:
+          ENVIRONMENT_VALUE: ${{ inputs.environment }}
+          SERVICE_NAME_VALUE: ${{ inputs.service_name }}
+          ROLLBACK_WORKFLOW_FILE: ${{ inputs.rollback_workflow_file }}
+          ROLLBACK_CONFIRM_TOKEN: ${{ inputs.rollback_confirm_token }}
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          STARTED_AT="$(date -u +%s)"
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          if [ -z "$SHORT_SHA" ]; then
+            SHORT_SHA="$(git rev-parse --short=7 HEAD 2>/dev/null || echo 'manual')"
+          fi
+          RELEASE_ID="$(date -u +%Y%m%dT%H%M%SZ)-${SHORT_SHA}"
+          SVC_BASE="${SERVICE_NAME_VALUE%.service}"
+          DEFAULT_CONFIRM="ROLLBACK-$(printf '%s' "$SVC_BASE" | tr '[:lower:].@ ' '[:upper:]---' | tr -cd 'A-Z0-9_-')"
+          CONFIRM_TOKEN="${ROLLBACK_CONFIRM_TOKEN:-$DEFAULT_CONFIRM}"
+
+          {
+            echo "DEPLOY_STARTED_AT=$STARTED_AT"
+            echo "DEPLOY_ENVIRONMENT=$ENVIRONMENT_VALUE"
+            echo "DEPLOY_MODE=release-symlink"
+            echo "DEPLOY_RELEASE_ID=$RELEASE_ID"
+            echo "DEPLOY_PREVIOUS_RELEASE="
+            echo "DEPLOY_BACKUP_SUMMARY="
+            echo "DEPLOY_PHASE=setup_ssh"
+            echo "ROLLBACK_ATTEMPTED=false"
+            echo "ROLLBACK_RESULT=not_needed"
+            echo "ROLLBACK_CONFIRM_VALUE=$CONFIRM_TOKEN"
+          } >> "$GITHUB_ENV"
+
+          if [ -n "$ROLLBACK_WORKFLOW_FILE" ] && [ -n "${GITHUB_REPOSITORY:-}" ]; then
+            echo "DEPLOY_ROLLBACK_URL=${GITHUB_SERVER_URL:-https://github.com}/${GITHUB_REPOSITORY}/actions/workflows/${ROLLBACK_WORKFLOW_FILE}" >> "$GITHUB_ENV"
+          fi
+          echo "release_id=$RELEASE_ID" >> "$GITHUB_OUTPUT"
+          echo "Initialized release $RELEASE_ID (env=$ENVIRONMENT_VALUE)"
+
+      - name: Run local build command
+        if: inputs.build_command != ''
+        env:
+          BUILD_COMMAND_VALUE: ${{ inputs.build_command }}
+        run: |
+          set -euo pipefail
+          echo "DEPLOY_PHASE=build" >> "$GITHUB_ENV"
+          bash -euo pipefail -c "$BUILD_COMMAND_VALUE"
+
+      - name: Setup pinned SSH
+        env:
+          SSH_KEY_VALUE: ${{ secrets.SSH_KEY }}
+          SSH_HOST_VALUE: ${{ secrets.SSH_HOST }}
+          SSH_KNOWN_HOSTS_VALUE: ${{ secrets.SSH_KNOWN_HOSTS }}
+          DEPLOY_USER_VALUE: ${{ inputs.deploy_user }}
+          SSH_PORT_VALUE: ${{ inputs.ssh_port }}
+        run: |
+          set -euo pipefail
+          echo "DEPLOY_PHASE=setup_ssh" >> "$GITHUB_ENV"
+          if [ -z "$SSH_KEY_VALUE" ]; then
+            echo "::error::Missing required secret SSH_KEY"
+            exit 1
+          fi
+          if [ -z "$SSH_HOST_VALUE" ]; then
+            echo "::error::Missing required secret SSH_HOST"
+            exit 1
+          fi
+          if [ -z "$SSH_KNOWN_HOSTS_VALUE" ]; then
+            echo "::error::Missing required secret SSH_KNOWN_HOSTS (pinned host keys are mandatory in v2)"
+            exit 1
+          fi
+          if [ -z "$DEPLOY_USER_VALUE" ]; then
+            echo "::error::deploy_user must not be empty"
+            exit 1
+          fi
+          case "$SSH_PORT_VALUE" in
+            ''|*[!0-9]*)
+              echo "::error::ssh_port must be a positive integer"
+              exit 1
+              ;;
+          esac
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$SSH_KEY_VALUE" > ~/.ssh/key.pem
+          chmod 600 ~/.ssh/key.pem
+          printf '%s\n' "$SSH_KNOWN_HOSTS_VALUE" > ~/.ssh/known_hosts
+          chmod 644 ~/.ssh/known_hosts
+          if ! grep -Eq '^[[:space:]]*[^#[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+[^[:space:]]+' ~/.ssh/known_hosts; then
+            echo "::error::SSH_KNOWN_HOSTS does not contain any valid host key entries"
+            exit 1
+          fi
+
+      - name: Prepare remote release directory
+        id: prepare_release
+        env:
+          SSH_HOST_VALUE: ${{ secrets.SSH_HOST }}
+          DEPLOY_USER_VALUE: ${{ inputs.deploy_user }}
+          SSH_PORT_VALUE: ${{ inputs.ssh_port }}
+          APP_DIR_VALUE: ${{ inputs.app_dir }}
+          BACKUP_DIR_VALUE: ${{ inputs.backup_dir }}
+          ROLLBACK_WORKFLOW_FILE: ${{ inputs.rollback_workflow_file }}
+        run: |
+          set -euo pipefail
+          echo "DEPLOY_PHASE=prepare_release" >> "$GITHUB_ENV"
+          printf -v q_app '%q' "$APP_DIR_VALUE"
+          printf -v q_rel '%q' "$DEPLOY_RELEASE_ID"
+          printf -v q_backup '%q' "$BACKUP_DIR_VALUE"
+          SSH_OPTS=(-i ~/.ssh/key.pem -p "$SSH_PORT_VALUE" -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15)
+          OUT="$(ssh "${SSH_OPTS[@]}" "${DEPLOY_USER_VALUE}@${SSH_HOST_VALUE}" \
+            "APP_DIR=$q_app RELEASE_ID=$q_rel BACKUP_DIR=$q_backup bash -s" <<'REMOTE'
+            set -euo pipefail
+            mkdir -p "${APP_DIR}/releases" "${APP_DIR}/shared" "${BACKUP_DIR:-${APP_DIR}/backups}"
+            if [ -e "${APP_DIR}/current" ] && [ ! -L "${APP_DIR}/current" ]; then
+              echo "ERROR: ${APP_DIR}/current exists and is not a symlink; migrate to releases/ layout before using v2" >&2
+              exit 1
+            fi
+            PREV_RELEASE=""
+            if [ -L "${APP_DIR}/current" ]; then
+              TARGET="$(readlink -f "${APP_DIR}/current" || true)"
+              if [ -n "$TARGET" ] && [ -d "$TARGET" ]; then
+                PREV_RELEASE="$(basename "$TARGET")"
+              fi
+            fi
+            NEW_RELEASE_DIR="${APP_DIR}/releases/${RELEASE_ID}"
+            mkdir -p "$NEW_RELEASE_DIR"
+            printf 'PREVIOUS_RELEASE=%s\n' "$PREV_RELEASE"
+          REMOTE
+          )"
+          PREV_RELEASE="$(printf '%s\n' "$OUT" | sed -n 's/^PREVIOUS_RELEASE=//p' | head -n 1)"
+          echo "DEPLOY_PREVIOUS_RELEASE=$PREV_RELEASE" >> "$GITHUB_ENV"
+          echo "previous_release=$PREV_RELEASE" >> "$GITHUB_OUTPUT"
+          if [ -n "$PREV_RELEASE" ] && [ -n "$ROLLBACK_WORKFLOW_FILE" ] && [ -n "${GITHUB_REPOSITORY:-}" ]; then
+            echo "DEPLOY_ROLLBACK_COMMAND=gh workflow run ${ROLLBACK_WORKFLOW_FILE} -R ${GITHUB_REPOSITORY} -f target_release=${PREV_RELEASE} -f confirm=${ROLLBACK_CONFIRM_VALUE}" >> "$GITHUB_ENV"
+          fi
+          echo "Prepared ${APP_DIR_VALUE}/releases/${DEPLOY_RELEASE_ID} (previous=${PREV_RELEASE:-none})"
+
+      - name: Sync release code via rsync
+        env:
+          SSH_HOST_VALUE: ${{ secrets.SSH_HOST }}
+          DEPLOY_USER_VALUE: ${{ inputs.deploy_user }}
+          SSH_PORT_VALUE: ${{ inputs.ssh_port }}
+          APP_DIR_VALUE: ${{ inputs.app_dir }}
+          RSYNC_SOURCE_VALUE: ${{ inputs.rsync_source }}
+          RSYNC_EXCLUDES_VALUE: ${{ inputs.rsync_excludes }}
+        run: |
+          set -euo pipefail
+          echo "DEPLOY_PHASE=sync_release" >> "$GITHUB_ENV"
+          ARGS=(rsync -az --delete)
+          IFS=',' read -ra ITEMS <<< "$RSYNC_EXCLUDES_VALUE"
+          for item in "${ITEMS[@]}"; do
+            trimmed="$(echo "$item" | xargs)"
+            if [ -n "$trimmed" ]; then
+              ARGS+=(--exclude="$trimmed")
+            fi
+          done
+          SSH_CMD="ssh -i ~/.ssh/key.pem -p ${SSH_PORT_VALUE} -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15"
+          ARGS+=(-e "$SSH_CMD")
+          ARGS+=("$RSYNC_SOURCE_VALUE" "${DEPLOY_USER_VALUE}@${SSH_HOST_VALUE}:${APP_DIR_VALUE}/releases/${DEPLOY_RELEASE_ID}/")
+          "${ARGS[@]}"
+
+      - name: Link shared paths and build per-release venv
+        env:
+          SSH_HOST_VALUE: ${{ secrets.SSH_HOST }}
+          DEPLOY_USER_VALUE: ${{ inputs.deploy_user }}
+          SSH_PORT_VALUE: ${{ inputs.ssh_port }}
+          APP_DIR_VALUE: ${{ inputs.app_dir }}
+          SHARED_LINKS_VALUE: ${{ inputs.shared_links }}
+          ENV_FILE_PATH_VALUE: ${{ inputs.env_file_path }}
+          PYTHON_BIN_VALUE: ${{ inputs.python_bin }}
+          VENV_COMMAND_VALUE: ${{ inputs.venv_command }}
+          INSTALL_COMMAND_VALUE: ${{ inputs.install_command }}
+          PRE_DEPLOY_SCRIPT_VALUE: ${{ inputs.pre_deploy_script }}
+        run: |
+          set -euo pipefail
+          echo "DEPLOY_PHASE=install_dependencies" >> "$GITHUB_ENV"
+          printf -v q_app '%q' "$APP_DIR_VALUE"
+          printf -v q_rel '%q' "$DEPLOY_RELEASE_ID"
+          printf -v q_prev '%q' "${DEPLOY_PREVIOUS_RELEASE:-}"
+          printf -v q_links '%q' "$SHARED_LINKS_VALUE"
+          printf -v q_env_file '%q' "$ENV_FILE_PATH_VALUE"
+          printf -v q_py '%q' "$PYTHON_BIN_VALUE"
+          printf -v q_venv_cmd '%q' "$VENV_COMMAND_VALUE"
+          printf -v q_install '%q' "$INSTALL_COMMAND_VALUE"
+          printf -v q_pre '%q' "$PRE_DEPLOY_SCRIPT_VALUE"
+          SSH_OPTS=(-i ~/.ssh/key.pem -p "$SSH_PORT_VALUE" -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15)
+          ssh "${SSH_OPTS[@]}" "${DEPLOY_USER_VALUE}@${SSH_HOST_VALUE}" \
+            "APP_DIR=$q_app RELEASE_ID=$q_rel PREVIOUS_RELEASE=$q_prev SHARED_LINKS=$q_links ENV_FILE_PATH=$q_env_file PYTHON_BIN=$q_py VENV_COMMAND=$q_venv_cmd INSTALL_COMMAND=$q_install PRE_DEPLOY_SCRIPT=$q_pre bash -s" <<'REMOTE'
+            set -euo pipefail
+            RELEASE_DIR="${APP_DIR}/releases/${RELEASE_ID}"
+            cd "$RELEASE_DIR"
+
+            if [ -n "$SHARED_LINKS" ]; then
+              IFS=',' read -ra LINKS <<< "$SHARED_LINKS"
+              for entry in "${LINKS[@]}"; do
+                rel_path="$(echo "$entry" | xargs)"
+                [ -z "$rel_path" ] && continue
+                case "$rel_path" in
+                  /*|*..*)
+                    echo "ERROR: unsafe shared_links entry: $rel_path" >&2
+                    exit 1
+                    ;;
+                esac
+                src="${APP_DIR}/shared/${rel_path}"
+                if [ ! -e "$src" ] && [ "$rel_path" = ".env" ] && [ -n "$ENV_FILE_PATH" ] && [ -e "$ENV_FILE_PATH" ]; then
+                  src="$ENV_FILE_PATH"
+                elif [ ! -e "$src" ] && [ "$rel_path" = ".env" ] && [ -f "${APP_DIR}/.env" ]; then
+                  src="${APP_DIR}/.env"
+                fi
+                if [ -e "$src" ]; then
+                  mkdir -p "$(dirname "${RELEASE_DIR}/${rel_path}")"
+                  rm -rf "${RELEASE_DIR}/${rel_path}"
+                  ln -sfn "$src" "${RELEASE_DIR}/${rel_path}"
+                  echo "Linked shared path: ${rel_path} -> ${src}"
+                fi
+              done
+            fi
+
+            if [ -n "$VENV_COMMAND" ]; then
+              bash -euo pipefail -c "$VENV_COMMAND"
+            else
+              "$PYTHON_BIN" -m venv .venv
+            fi
+            if [ ! -f ".venv/bin/activate" ]; then
+              echo "ERROR: per-release virtualenv .venv/bin/activate was not created" >&2
+              exit 1
+            fi
+            # shellcheck disable=SC1091
+            source .venv/bin/activate
+            if [ -n "$INSTALL_COMMAND" ]; then
+              bash -euo pipefail -c "$INSTALL_COMMAND"
+            fi
+
+            if [ -n "$PRE_DEPLOY_SCRIPT" ]; then
+              export APP_DIR RELEASE_DIR RELEASE_ID PREVIOUS_RELEASE
+              bash -euo pipefail -c "$PRE_DEPLOY_SCRIPT"
+            fi
+          REMOTE
+
+      - name: Run pre-migration backup hook
+        if: inputs.sqlite_backup_db_path != '' || inputs.pg_backup_dsn_env != '' || inputs.backup_command != ''
+        env:
+          SSH_HOST_VALUE: ${{ secrets.SSH_HOST }}
+          DEPLOY_USER_VALUE: ${{ inputs.deploy_user }}
+          SSH_PORT_VALUE: ${{ inputs.ssh_port }}
+          APP_DIR_VALUE: ${{ inputs.app_dir }}
+          SERVICE_NAME_VALUE: ${{ inputs.service_name }}
+          BACKUP_DIR_VALUE: ${{ inputs.backup_dir }}
+          BACKUP_KEEP_COUNT_VALUE: ${{ inputs.backup_keep_count }}
+          SQLITE_BACKUP_DB_PATH_VALUE: ${{ inputs.sqlite_backup_db_path }}
+          PG_BACKUP_DSN_ENV_VALUE: ${{ inputs.pg_backup_dsn_env }}
+          BACKUP_COMMAND_VALUE: ${{ inputs.backup_command }}
+          ENV_FILE_PATH_VALUE: ${{ inputs.env_file_path }}
+          PYTHON_BIN_VALUE: ${{ inputs.python_bin }}
+        run: |
+          set -euo pipefail
+          echo "DEPLOY_PHASE=backup" >> "$GITHUB_ENV"
+          printf -v q_app '%q' "$APP_DIR_VALUE"
+          printf -v q_rel '%q' "$DEPLOY_RELEASE_ID"
+          printf -v q_prev '%q' "${DEPLOY_PREVIOUS_RELEASE:-}"
+          printf -v q_svc '%q' "$SERVICE_NAME_VALUE"
+          printf -v q_bdir '%q' "$BACKUP_DIR_VALUE"
+          printf -v q_keep '%q' "$BACKUP_KEEP_COUNT_VALUE"
+          printf -v q_sqlite '%q' "$SQLITE_BACKUP_DB_PATH_VALUE"
+          printf -v q_pg_env '%q' "$PG_BACKUP_DSN_ENV_VALUE"
+          printf -v q_bcmd '%q' "$BACKUP_COMMAND_VALUE"
+          printf -v q_env_file '%q' "$ENV_FILE_PATH_VALUE"
+          printf -v q_py '%q' "$PYTHON_BIN_VALUE"
+          SSH_OPTS=(-i ~/.ssh/key.pem -p "$SSH_PORT_VALUE" -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15)
+          BACKUP_OUT="$(ssh "${SSH_OPTS[@]}" "${DEPLOY_USER_VALUE}@${SSH_HOST_VALUE}" \
+            "APP_DIR=$q_app RELEASE_ID=$q_rel PREVIOUS_RELEASE=$q_prev SERVICE_NAME=$q_svc BACKUP_DIR=$q_bdir BACKUP_KEEP_COUNT=$q_keep SQLITE_BACKUP_DB_PATH=$q_sqlite PG_BACKUP_DSN_ENV=$q_pg_env BACKUP_COMMAND=$q_bcmd ENV_FILE_PATH=$q_env_file PYTHON_BIN=$q_py bash -s" <<'REMOTE'
+            set -euo pipefail
+            RELEASE_DIR="${APP_DIR}/releases/${RELEASE_ID}"
+            TARGET_BACKUP_DIR="${BACKUP_DIR:-${APP_DIR}/backups}"
+            mkdir -p "$TARGET_BACKUP_DIR"
+            chmod 700 "$TARGET_BACKUP_DIR" || true
+            KEEP_COUNT="${BACKUP_KEEP_COUNT:-10}"
+            case "$KEEP_COUNT" in
+              ''|*[!0-9]*)
+                echo "ERROR: backup_keep_count must be a non-negative integer" >&2
+                exit 2
+                ;;
+            esac
+
+            SUMMARY_PARTS=()
+
+            if [ -n "$SQLITE_BACKUP_DB_PATH" ]; then
+              if [ ! -f "$SQLITE_BACKUP_DB_PATH" ]; then
+                echo "ERROR: SQLite DB not found for backup: $SQLITE_BACKUP_DB_PATH" >&2
+                exit 1
+              fi
+              OUT_NAME="$(basename "$SQLITE_BACKUP_DB_PATH" .db)-release-${RELEASE_ID}.db.gz"
+              OUT_PATH="${TARGET_BACKUP_DIR}/${OUT_NAME}"
+              "$PYTHON_BIN" - "$SQLITE_BACKUP_DB_PATH" "$OUT_PATH" <<'PY'
+          import gzip
+          import os
+          import shutil
+          import sqlite3
+          import sys
+          from pathlib import Path
+
+          src_path = Path(sys.argv[1])
+          out_path = Path(sys.argv[2])
+          tmp_db = out_path.with_suffix(".tmp.db")
+          tmp_gz = out_path.with_suffix(".gz.part")
+
+          try:
+              with sqlite3.connect(str(src_path), timeout=30) as src_conn:
+                  with sqlite3.connect(str(tmp_db)) as dst_conn:
+                      src_conn.backup(dst_conn)
+                      check = dst_conn.execute("PRAGMA integrity_check;").fetchall()
+                      if check != [("ok",)]:
+                          raise RuntimeError(f"SQLite backup integrity_check failed: {check}")
+              with tmp_db.open("rb") as f_in, gzip.open(tmp_gz, "wb") as f_out:
+                  shutil.copyfileobj(f_in, f_out)
+              os.chmod(tmp_gz, 0o600)
+              os.replace(tmp_gz, out_path)
+              if out_path.stat().st_size <= 0:
+                  raise RuntimeError("SQLite backup archive is empty")
+          finally:
+              for leftover in (tmp_db, tmp_gz):
+                  if leftover.exists():
+                      leftover.unlink()
+          PY
+              if [ "$KEEP_COUNT" -gt 0 ]; then
+                PREFIX="$(basename "$SQLITE_BACKUP_DB_PATH" .db)-release-"
+                while IFS= read -r old_backup; do
+                  [ -n "$old_backup" ] && rm -f -- "$old_backup"
+                done < <((ls -1t "${TARGET_BACKUP_DIR}/${PREFIX}"*.db.gz 2>/dev/null || true) | tail -n +"$((KEEP_COUNT + 1))")
+              fi
+              SUMMARY_PARTS+=("SQLite 热备已完成（${OUT_NAME}）")
+            fi
+
+            if [ -n "$PG_BACKUP_DSN_ENV" ]; then
+              RESOLVED_ENV="$ENV_FILE_PATH"
+              if [ -z "$RESOLVED_ENV" ]; then
+                if [ -f "${APP_DIR}/shared/.env" ]; then
+                  RESOLVED_ENV="${APP_DIR}/shared/.env"
+                elif [ -f "${APP_DIR}/.env" ]; then
+                  RESOLVED_ENV="${APP_DIR}/.env"
+                fi
+              fi
+              if [ -n "$RESOLVED_ENV" ] && [ -f "$RESOLVED_ENV" ]; then
+                set -a
+                # shellcheck disable=SC1090
+                source "$RESOLVED_ENV"
+                set +a
+              fi
+              case "$PG_BACKUP_DSN_ENV" in
+                *[!A-Za-z0-9_]*|'')
+                  echo "ERROR: invalid pg_backup_dsn_env identifier: $PG_BACKUP_DSN_ENV" >&2
+                  exit 2
+                  ;;
+              esac
+              PG_DSN="${!PG_BACKUP_DSN_ENV:-}"
+              if [ -z "$PG_DSN" ]; then
+                echo "ERROR: PostgreSQL DSN env var ${PG_BACKUP_DSN_ENV} is empty" >&2
+                exit 1
+              fi
+              if ! command -v pg_dump >/dev/null 2>&1; then
+                echo "ERROR: pg_dump not found on target host" >&2
+                exit 1
+              fi
+              SVC_SAFE="$(printf '%s' "${SERVICE_NAME%.service}" | tr -cd 'A-Za-z0-9._-')"
+              DUMP_NAME="pg-${SVC_SAFE}-${RELEASE_ID}.dump"
+              DUMP_PATH="${TARGET_BACKUP_DIR}/${DUMP_NAME}"
+              pg_dump -Fc --no-owner --no-privileges -f "${DUMP_PATH}.part" "$PG_DSN"
+              if [ ! -s "${DUMP_PATH}.part" ]; then
+                rm -f "${DUMP_PATH}.part"
+                echo "ERROR: pg_dump produced empty backup" >&2
+                exit 1
+              fi
+              chmod 600 "${DUMP_PATH}.part"
+              mv -f "${DUMP_PATH}.part" "$DUMP_PATH"
+              if [ "$KEEP_COUNT" -gt 0 ]; then
+                while IFS= read -r old_dump; do
+                  [ -n "$old_dump" ] && rm -f -- "$old_dump"
+                done < <((ls -1t "${TARGET_BACKUP_DIR}/pg-${SVC_SAFE}-"*.dump 2>/dev/null || true) | tail -n +"$((KEEP_COUNT + 1))")
+              fi
+              SUMMARY_PARTS+=("PostgreSQL 预备份已完成（${DUMP_NAME}）")
+            fi
+
+            if [ -n "$BACKUP_COMMAND" ]; then
+              export APP_DIR RELEASE_DIR RELEASE_ID PREVIOUS_RELEASE BACKUP_DIR="$TARGET_BACKUP_DIR"
+              cd "$RELEASE_DIR"
+              bash -euo pipefail -c "$BACKUP_COMMAND"
+              SUMMARY_PARTS+=("自定义预备份钩子已完成")
+            fi
+
+            IFS='；'
+            printf 'BACKUP_SUMMARY=%s\n' "${SUMMARY_PARTS[*]}"
+          REMOTE
+          )"
+          BACKUP_SUMMARY_LINE="$(printf '%s\n' "$BACKUP_OUT" | sed -n 's/^BACKUP_SUMMARY=//p' | tail -n 1)"
+          echo "DEPLOY_BACKUP_SUMMARY=$BACKUP_SUMMARY_LINE" >> "$GITHUB_ENV"
+          echo "Backup summary: $BACKUP_SUMMARY_LINE"
+
+      - name: Run database migrations
+        if: inputs.run_migrations
+        env:
+          SSH_HOST_VALUE: ${{ secrets.SSH_HOST }}
+          DEPLOY_USER_VALUE: ${{ inputs.deploy_user }}
+          SSH_PORT_VALUE: ${{ inputs.ssh_port }}
+          APP_DIR_VALUE: ${{ inputs.app_dir }}
+          ENV_FILE_PATH_VALUE: ${{ inputs.env_file_path }}
+          MIGRATION_COMMAND_VALUE: ${{ inputs.migration_command }}
+        run: |
+          set -euo pipefail
+          echo "DEPLOY_PHASE=run_migrations" >> "$GITHUB_ENV"
+          printf -v q_app '%q' "$APP_DIR_VALUE"
+          printf -v q_rel '%q' "$DEPLOY_RELEASE_ID"
+          printf -v q_env_file '%q' "$ENV_FILE_PATH_VALUE"
+          printf -v q_mig '%q' "$MIGRATION_COMMAND_VALUE"
+          SSH_OPTS=(-i ~/.ssh/key.pem -p "$SSH_PORT_VALUE" -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15)
+          ssh "${SSH_OPTS[@]}" "${DEPLOY_USER_VALUE}@${SSH_HOST_VALUE}" \
+            "APP_DIR=$q_app RELEASE_ID=$q_rel ENV_FILE_PATH=$q_env_file MIGRATION_COMMAND=$q_mig bash -s" <<'REMOTE'
+            set -euo pipefail
+            RELEASE_DIR="${APP_DIR}/releases/${RELEASE_ID}"
+            cd "$RELEASE_DIR"
+            # shellcheck disable=SC1091
+            source .venv/bin/activate
+            RESOLVED_ENV="$ENV_FILE_PATH"
+            if [ -z "$RESOLVED_ENV" ]; then
+              if [ -f "${APP_DIR}/shared/.env" ]; then
+                RESOLVED_ENV="${APP_DIR}/shared/.env"
+              elif [ -f "${APP_DIR}/.env" ]; then
+                RESOLVED_ENV="${APP_DIR}/.env"
+              fi
+            fi
+            if [ -n "$RESOLVED_ENV" ] && [ -f "$RESOLVED_ENV" ]; then
+              set -a
+              # shellcheck disable=SC1090
+              source "$RESOLVED_ENV"
+              set +a
+            fi
+            bash -euo pipefail -c "$MIGRATION_COMMAND"
+          REMOTE
+
+      - name: Atomic symlink switch and service restart
+        env:
+          SSH_HOST_VALUE: ${{ secrets.SSH_HOST }}
+          DEPLOY_USER_VALUE: ${{ inputs.deploy_user }}
+          SSH_PORT_VALUE: ${{ inputs.ssh_port }}
+          USE_SUDO_SYSTEMCTL_VALUE: ${{ inputs.use_sudo_systemctl }}
+          APP_DIR_VALUE: ${{ inputs.app_dir }}
+          SERVICE_NAME_VALUE: ${{ inputs.service_name }}
+          EXTRA_SERVICES_VALUE: ${{ inputs.extra_services }}
+          HOST_LOCK_PATH: ${{ inputs.host_lock_path }}
+          HOST_LOCK_WAIT_SECONDS: ${{ inputs.host_lock_wait_seconds }}
+        run: |
+          set -euo pipefail
+          echo "DEPLOY_PHASE=switch_traffic" >> "$GITHUB_ENV"
+          LOCK_OWNER="${GITHUB_REPOSITORY##*/}@${GITHUB_SHA:0:7}#run-${GITHUB_RUN_ID:-manual}:switch"
+          printf -v q_lock '%q' "$HOST_LOCK_PATH"
+          printf -v q_wait '%q' "$HOST_LOCK_WAIT_SECONDS"
+          printf -v q_owner '%q' "$LOCK_OWNER"
+          printf -v q_app '%q' "$APP_DIR_VALUE"
+          printf -v q_rel '%q' "$DEPLOY_RELEASE_ID"
+          printf -v q_service '%q' "$SERVICE_NAME_VALUE"
+          printf -v q_extra '%q' "$EXTRA_SERVICES_VALUE"
+          printf -v q_sudo '%q' "$USE_SUDO_SYSTEMCTL_VALUE"
+          SSH_OPTS=(-i ~/.ssh/key.pem -p "$SSH_PORT_VALUE" -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15)
+          ssh "${SSH_OPTS[@]}" "${DEPLOY_USER_VALUE}@${SSH_HOST_VALUE}" \
+            "HOST_LOCK_PATH=$q_lock HOST_LOCK_WAIT_SECONDS=$q_wait HOST_LOCK_OWNER=$q_owner APP_DIR=$q_app RELEASE_ID=$q_rel SERVICE_NAME=$q_service EXTRA_SERVICES=$q_extra USE_SUDO_SYSTEMCTL=$q_sudo bash -s" <<'REMOTE'
+            set -euo pipefail
+            if [ -n "${HOST_LOCK_PATH:-}" ]; then
+              case "$HOST_LOCK_PATH" in
+                *.lock) HOST_LOCK_META="${HOST_LOCK_PATH%.lock}.meta" ;;
+                *) HOST_LOCK_META="${HOST_LOCK_PATH}.meta" ;;
+              esac
+              WAIT_SECS="${HOST_LOCK_WAIT_SECONDS:-300}"
+              case "$WAIT_SECS" in
+                ''|*[!0-9]*)
+                  echo "[host-lock] ERROR: host_lock_wait_seconds must be a non-negative integer (got: $WAIT_SECS)" >&2
+                  exit 2
+                  ;;
+              esac
+              mkdir -p "$(dirname "$HOST_LOCK_PATH")"
+              exec 8>"$HOST_LOCK_PATH"
+              if ! flock -w "$WAIT_SECS" 8; then
+                echo "[host-lock] ERROR: timed out after ${WAIT_SECS}s waiting for ${HOST_LOCK_PATH}" >&2
+                if [ -r "$HOST_LOCK_META" ]; then
+                  echo "[host-lock] current lock holder:" >&2
+                  cat "$HOST_LOCK_META" >&2 || true
+                fi
+                exit 1
+              fi
+              trap 'rm -f "$HOST_LOCK_META"' EXIT
+              printf 'owner=%s\npid=%s\nacquired_at=%s\n' \
+                "${HOST_LOCK_OWNER:-deploy}" "$$" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$HOST_LOCK_META"
+              export HOST_LOCK_HELD_PATH="$HOST_LOCK_PATH"
+            fi
+            (
+              set -euo pipefail
+              SYSTEMCTL=(systemctl)
+              if [ "$(id -u)" -ne 0 ] && [ "${USE_SUDO_SYSTEMCTL:-true}" = "true" ]; then
+                SYSTEMCTL=(sudo -n systemctl)
+              fi
+
+              NEW_RELEASE_DIR="${APP_DIR}/releases/${RELEASE_ID}"
+              if [ ! -d "$NEW_RELEASE_DIR" ]; then
+                echo "ERROR: release directory missing: $NEW_RELEASE_DIR" >&2
+                exit 1
+              fi
+              if [ -e "${APP_DIR}/current" ] && [ ! -L "${APP_DIR}/current" ]; then
+                echo "ERROR: ${APP_DIR}/current is not a symlink, aborting atomic switch" >&2
+                exit 1
+              fi
+              TMP_LINK="${APP_DIR}/.current.next.$$"
+              ln -sfn "$NEW_RELEASE_DIR" "$TMP_LINK"
+              if command -v python3 >/dev/null 2>&1; then
+                python3 -c 'import os, sys; os.replace(sys.argv[1], sys.argv[2])' "$TMP_LINK" "${APP_DIR}/current"
+              else
+                mv -Tf "$TMP_LINK" "${APP_DIR}/current"
+              fi
+              echo "Switched ${APP_DIR}/current -> ${NEW_RELEASE_DIR}"
+
+              "${SYSTEMCTL[@]}" restart "$SERVICE_NAME"
+              echo "Restarted $SERVICE_NAME"
+
+              if [ -n "$EXTRA_SERVICES" ]; then
+                IFS=',' read -ra SVCS <<< "$EXTRA_SERVICES"
+                for svc in "${SVCS[@]}"; do
+                  svc="$(echo "$svc" | xargs)"
+                  [ -z "$svc" ] && continue
+                  if "${SYSTEMCTL[@]}" is-enabled "$svc" >/dev/null 2>&1; then
+                    "${SYSTEMCTL[@]}" restart "$svc"
+                    echo "Restarted $svc"
+                  else
+                    echo "Skipped $svc (not enabled)"
+                  fi
+                done
+              fi
+            )
+          REMOTE
+
+      - name: Health check with automatic rollback
+        env:
+          SSH_HOST_VALUE: ${{ secrets.SSH_HOST }}
+          DEPLOY_USER_VALUE: ${{ inputs.deploy_user }}
+          SSH_PORT_VALUE: ${{ inputs.ssh_port }}
+          USE_SUDO_SYSTEMCTL_VALUE: ${{ inputs.use_sudo_systemctl }}
+          APP_DIR_VALUE: ${{ inputs.app_dir }}
+          SERVICE_NAME_VALUE: ${{ inputs.service_name }}
+          EXTRA_SERVICES_VALUE: ${{ inputs.extra_services }}
+          HEALTH_URL_VALUE: ${{ inputs.health_url }}
+          HEALTH_INITIAL_DELAY_VALUE: ${{ inputs.health_initial_delay_seconds }}
+          HEALTH_TIMEOUT_VALUE: ${{ inputs.health_timeout_seconds }}
+          HEALTH_INTERVAL_VALUE: ${{ inputs.health_interval_seconds }}
+          HEALTH_EXPECTED_STATUS_VALUE: ${{ inputs.health_expected_status }}
+          HEALTH_CHECK_COMMAND_VALUE: ${{ inputs.health_check_command }}
+          PUBLIC_HEALTH_URL_VALUE: ${{ inputs.public_health_url }}
+          PUBLIC_HEALTH_TIMEOUT_VALUE: ${{ inputs.public_health_timeout_seconds }}
+          HOST_LOCK_PATH: ${{ inputs.host_lock_path }}
+          HOST_LOCK_WAIT_SECONDS: ${{ inputs.host_lock_wait_seconds }}
+        run: |
+          set -euo pipefail
+          echo "DEPLOY_PHASE=health_check" >> "$GITHUB_ENV"
+          mkdir -p artifacts
+          SSH_OPTS=(-i ~/.ssh/key.pem -p "$SSH_PORT_VALUE" -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15)
+
+          poll_remote_health() {
+            printf -v q_url '%q' "$HEALTH_URL_VALUE"
+            printf -v q_svc '%q' "$SERVICE_NAME_VALUE"
+            printf -v q_delay '%q' "$HEALTH_INITIAL_DELAY_VALUE"
+            printf -v q_timeout '%q' "$HEALTH_TIMEOUT_VALUE"
+            printf -v q_interval '%q' "$HEALTH_INTERVAL_VALUE"
+            printf -v q_expect '%q' "$HEALTH_EXPECTED_STATUS_VALUE"
+            printf -v q_sudo '%q' "$USE_SUDO_SYSTEMCTL_VALUE"
+            ssh "${SSH_OPTS[@]}" "${DEPLOY_USER_VALUE}@${SSH_HOST_VALUE}" \
+              "HEALTH_URL=$q_url SERVICE_NAME=$q_svc INITIAL_DELAY=$q_delay TIMEOUT_SECS=$q_timeout INTERVAL_SECS=$q_interval EXPECTED_STATUS=$q_expect USE_SUDO_SYSTEMCTL=$q_sudo bash -s" <<'REMOTE'
+              set -euo pipefail
+              SYSTEMCTL=(systemctl)
+              if [ "$(id -u)" -ne 0 ] && [ "${USE_SUDO_SYSTEMCTL:-true}" = "true" ]; then
+                SYSTEMCTL=(sudo -n systemctl)
+              fi
+              sleep "${INITIAL_DELAY:-2}"
+              DEADLINE=$(( $(date +%s) + ${TIMEOUT_SECS:-30} ))
+              LAST_STATUS="000"
+              while true; do
+                LAST_STATUS="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 5 "$HEALTH_URL" || echo '000')"
+                ACTIVE="$("${SYSTEMCTL[@]}" is-active "$SERVICE_NAME" 2>/dev/null || echo 'inactive')"
+                if [ "$ACTIVE" = "active" ] && [ "$LAST_STATUS" = "$EXPECTED_STATUS" ]; then
+                  echo "LOCAL_HEALTH_STATUS=${LAST_STATUS}"
+                  exit 0
+                fi
+                if [ "$EXPECTED_STATUS" = "200" ] && [ "$ACTIVE" = "active" ]; then
+                  case "$LAST_STATUS" in
+                    401|403|404)
+                      echo "LOCAL_HEALTH_STATUS=${LAST_STATUS}"
+                      echo "Deterministic HTTP ${LAST_STATUS} from ${HEALTH_URL}; failing fast" >&2
+                      exit 1
+                      ;;
+                  esac
+                fi
+                if [ "$(date +%s)" -ge "$DEADLINE" ]; then
+                  echo "LOCAL_HEALTH_STATUS=${LAST_STATUS}"
+                  echo "Health check timed out (active=${ACTIVE}, http=${LAST_STATUS})" >&2
+                  exit 1
+                fi
+                sleep "${INTERVAL_SECS:-2}"
+              done
+          REMOTE
+          }
+
+          CHECK_FAILED=0
+          FAIL_REASON=""
+          LOCAL_STATUS="unknown"
+          PUBLIC_STATUS="skipped"
+
+          if LOCAL_OUT="$(poll_remote_health 2>&1)"; then
+            LOCAL_STATUS="$(printf '%s\n' "$LOCAL_OUT" | sed -n 's/^LOCAL_HEALTH_STATUS=//p' | tail -n 1)"
+            echo "Local health check passed (HTTP ${LOCAL_STATUS})"
+          else
+            CHECK_FAILED=1
+            LOCAL_STATUS="$(printf '%s\n' "$LOCAL_OUT" | sed -n 's/^LOCAL_HEALTH_STATUS=//p' | tail -n 1)"
+            FAIL_REASON="本地健康检查失败（HTTP ${LOCAL_STATUS:-无响应}）"
+            printf '%s\n' "$LOCAL_OUT" | tail -n 40 > artifacts/error-excerpt.txt
+          fi
+
+          if [ "$CHECK_FAILED" -eq 0 ] && [ -n "$HEALTH_CHECK_COMMAND_VALUE" ]; then
+            printf -v q_app '%q' "$APP_DIR_VALUE"
+            printf -v q_rel '%q' "$DEPLOY_RELEASE_ID"
+            printf -v q_cmd '%q' "$HEALTH_CHECK_COMMAND_VALUE"
+            if ! PROBE_OUT="$(ssh "${SSH_OPTS[@]}" "${DEPLOY_USER_VALUE}@${SSH_HOST_VALUE}" \
+              "APP_DIR=$q_app RELEASE_ID=$q_rel HEALTH_CHECK_COMMAND=$q_cmd bash -s" <<'REMOTE' 2>&1
+              set -euo pipefail
+              export APP_DIR RELEASE_ID RELEASE_DIR="${APP_DIR}/releases/${RELEASE_ID}"
+              cd "${APP_DIR}/current"
+              bash -euo pipefail -c "$HEALTH_CHECK_COMMAND"
+          REMOTE
+            )"; then
+              CHECK_FAILED=1
+              FAIL_REASON="自定义业务探针失败"
+              printf '%s\n' "$PROBE_OUT" | tail -n 40 > artifacts/error-excerpt.txt
+            else
+              echo "Custom health check command passed"
+            fi
+          fi
+
+          if [ "$CHECK_FAILED" -eq 0 ] && [ -n "$PUBLIC_HEALTH_URL_VALUE" ]; then
+            echo "DEPLOY_PHASE=public_health_check" >> "$GITHUB_ENV"
+            PUB_DEADLINE=$(( $(date +%s) + PUBLIC_HEALTH_TIMEOUT_VALUE ))
+            PUB_OK=0
+            while true; do
+              PUBLIC_STATUS="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 "$PUBLIC_HEALTH_URL_VALUE" || echo '000')"
+              if [ "$PUBLIC_STATUS" = "$HEALTH_EXPECTED_STATUS_VALUE" ]; then
+                PUB_OK=1
+                echo "Public health check passed (HTTP ${PUBLIC_STATUS})"
+                break
+              fi
+              if [ "$(date +%s)" -ge "$PUB_DEADLINE" ]; then
+                break
+              fi
+              sleep 2
+            done
+            if [ "$PUB_OK" -ne 1 ]; then
+              CHECK_FAILED=1
+              FAIL_REASON="公网外部验活失败（HTTP ${PUBLIC_STATUS:-无响应}）"
+              printf 'Public health check failed for %s: HTTP %s\n' "$PUBLIC_HEALTH_URL_VALUE" "${PUBLIC_STATUS:-000}" > artifacts/error-excerpt.txt
+            fi
+          fi
+
+          if [ "$CHECK_FAILED" -eq 0 ]; then
+            LOCAL_STATUS_JSON="$LOCAL_STATUS" PUBLIC_STATUS_JSON="$PUBLIC_STATUS" HEALTH_URL_JSON="$HEALTH_URL_VALUE" PUBLIC_URL_JSON="$PUBLIC_HEALTH_URL_VALUE" EXPECTED_JSON="$HEALTH_EXPECTED_STATUS_VALUE" python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          local_status = os.environ["LOCAL_STATUS_JSON"]
+          pub_status = os.environ["PUBLIC_STATUS_JSON"]
+          pub_url = os.environ["PUBLIC_URL_JSON"]
+          summary = f"本地验活通过（HTTP {local_status}）"
+          if pub_url:
+              summary += f"；公网验活通过（HTTP {pub_status}）"
+          payload = {
+              "status": "success",
+              "check_type": "http_health_check_v2",
+              "target": os.environ["HEALTH_URL_JSON"],
+              "public_target": pub_url or None,
+              "expected_status": int(os.environ["EXPECTED_JSON"]),
+              "observed_status": int(local_status) if local_status.isdigit() else local_status,
+              "public_observed_status": int(pub_status) if pub_status.isdigit() else (pub_status if pub_url else None),
+              "summary": summary,
+          }
+          Path("artifacts/release-smoke.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+          PY
+            {
+              echo "DEPLOY_PHASE=completed"
+              echo "ROLLBACK_ATTEMPTED=false"
+              echo "ROLLBACK_RESULT=available_if_needed"
+            } >> "$GITHUB_ENV"
+          else
+            echo "::error::${FAIL_REASON}"
+            echo "=== Recent service logs ==="
+            printf -v q_svc '%q' "$SERVICE_NAME_VALUE"
+            printf -v q_sudo '%q' "$USE_SUDO_SYSTEMCTL_VALUE"
+            LOG_TAIL="$(ssh "${SSH_OPTS[@]}" "${DEPLOY_USER_VALUE}@${SSH_HOST_VALUE}" \
+              "SERVICE_NAME=$q_svc USE_SUDO_SYSTEMCTL=$q_sudo bash -s" <<'REMOTE' 2>&1 || true
+              JOURNAL=(journalctl)
+              if [ "$(id -u)" -ne 0 ] && [ "${USE_SUDO_SYSTEMCTL:-true}" = "true" ]; then
+                JOURNAL=(sudo -n journalctl)
+              fi
+              "${JOURNAL[@]}" -u "$SERVICE_NAME" -n 30 --no-pager || true
+          REMOTE
+            )"
+            printf '%s\n' "$LOG_TAIL"
+            if [ -n "$LOG_TAIL" ]; then
+              printf '\n--- service journal ---\n%s\n' "$LOG_TAIL" >> artifacts/error-excerpt.txt
+            fi
+
+            echo "=== Automatic rollback to previous release ==="
+            ROLLBACK_STATUS="failed"
+            if [ -z "${DEPLOY_PREVIOUS_RELEASE:-}" ]; then
+              ROLLBACK_STATUS="not_available"
+              echo "No previous release recorded; skipping automatic rollback"
+            else
+              LOCK_OWNER="${GITHUB_REPOSITORY##*/}@${GITHUB_SHA:0:7}#run-${GITHUB_RUN_ID:-manual}:rollback"
+              printf -v q_lock '%q' "$HOST_LOCK_PATH"
+              printf -v q_wait '%q' "$HOST_LOCK_WAIT_SECONDS"
+              printf -v q_owner '%q' "$LOCK_OWNER"
+              printf -v q_app '%q' "$APP_DIR_VALUE"
+              printf -v q_prev '%q' "$DEPLOY_PREVIOUS_RELEASE"
+              printf -v q_service '%q' "$SERVICE_NAME_VALUE"
+              printf -v q_extra '%q' "$EXTRA_SERVICES_VALUE"
+              printf -v q_sudo '%q' "$USE_SUDO_SYSTEMCTL_VALUE"
+              if ssh "${SSH_OPTS[@]}" "${DEPLOY_USER_VALUE}@${SSH_HOST_VALUE}" \
+                "HOST_LOCK_PATH=$q_lock HOST_LOCK_WAIT_SECONDS=$q_wait HOST_LOCK_OWNER=$q_owner APP_DIR=$q_app PREVIOUS_RELEASE=$q_prev SERVICE_NAME=$q_service EXTRA_SERVICES=$q_extra USE_SUDO_SYSTEMCTL=$q_sudo bash -s" <<'REMOTE'
+                set -euo pipefail
+                if [ -n "${HOST_LOCK_PATH:-}" ]; then
+                  case "$HOST_LOCK_PATH" in
+                    *.lock) HOST_LOCK_META="${HOST_LOCK_PATH%.lock}.meta" ;;
+                    *) HOST_LOCK_META="${HOST_LOCK_PATH}.meta" ;;
+                  esac
+                  WAIT_SECS="${HOST_LOCK_WAIT_SECONDS:-300}"
+                  case "$WAIT_SECS" in
+                    ''|*[!0-9]*)
+                      echo "[host-lock] ERROR: host_lock_wait_seconds must be a non-negative integer (got: $WAIT_SECS)" >&2
+                      exit 3
+                      ;;
+                  esac
+                  mkdir -p "$(dirname "$HOST_LOCK_PATH")"
+                  exec 8>"$HOST_LOCK_PATH"
+                  if ! flock -w "$WAIT_SECS" 8; then
+                    echo "[host-lock] ERROR: timed out after ${WAIT_SECS}s waiting for ${HOST_LOCK_PATH}" >&2
+                    if [ -r "$HOST_LOCK_META" ]; then
+                      echo "[host-lock] current lock holder:" >&2
+                      cat "$HOST_LOCK_META" >&2 || true
+                    fi
+                    exit 1
+                  fi
+                  trap 'rm -f "$HOST_LOCK_META"' EXIT
+                  printf 'owner=%s\npid=%s\nacquired_at=%s\n' \
+                    "${HOST_LOCK_OWNER:-deploy}" "$$" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$HOST_LOCK_META"
+                  export HOST_LOCK_HELD_PATH="$HOST_LOCK_PATH"
+                fi
+                (
+                  set -euo pipefail
+                  SYSTEMCTL=(systemctl)
+                  if [ "$(id -u)" -ne 0 ] && [ "${USE_SUDO_SYSTEMCTL:-true}" = "true" ]; then
+                    SYSTEMCTL=(sudo -n systemctl)
+                  fi
+                  PREV_DIR="${APP_DIR}/releases/${PREVIOUS_RELEASE}"
+                  if [ ! -d "$PREV_DIR" ]; then
+                    echo "Previous release directory missing: $PREV_DIR" >&2
+                    exit 2
+                  fi
+                  TMP_LINK="${APP_DIR}/.current.rollback.$$"
+                  ln -sfn "$PREV_DIR" "$TMP_LINK"
+                  if command -v python3 >/dev/null 2>&1; then
+                    python3 -c 'import os, sys; os.replace(sys.argv[1], sys.argv[2])' "$TMP_LINK" "${APP_DIR}/current"
+                  else
+                    mv -Tf "$TMP_LINK" "${APP_DIR}/current"
+                  fi
+                  "${SYSTEMCTL[@]}" restart "$SERVICE_NAME"
+                  if [ -n "$EXTRA_SERVICES" ]; then
+                    IFS=',' read -ra SVCS <<< "$EXTRA_SERVICES"
+                    for svc in "${SVCS[@]}"; do
+                      svc="$(echo "$svc" | xargs)"
+                      [ -z "$svc" ] && continue
+                      if "${SYSTEMCTL[@]}" is-enabled "$svc" >/dev/null 2>&1; then
+                        "${SYSTEMCTL[@]}" restart "$svc"
+                      fi
+                    done
+                  fi
+                  echo "Switched back to ${PREV_DIR} and restarted ${SERVICE_NAME}"
+                )
+          REMOTE
+              then
+                if poll_remote_health >/dev/null 2>&1; then
+                  if [ -n "$PUBLIC_HEALTH_URL_VALUE" ]; then
+                    RB_PUB_STATUS="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 "$PUBLIC_HEALTH_URL_VALUE" || echo '000')"
+                    if [ "$RB_PUB_STATUS" = "$HEALTH_EXPECTED_STATUS_VALUE" ]; then
+                      ROLLBACK_STATUS="success"
+                      echo "Post-rollback local and public health checks PASSED (HTTP ${RB_PUB_STATUS})"
+                    else
+                      ROLLBACK_STATUS="failed"
+                      echo "::error::Post-rollback public health check FAILED (HTTP ${RB_PUB_STATUS})"
+                    fi
+                  else
+                    ROLLBACK_STATUS="success"
+                    echo "Post-rollback health check PASSED"
+                  fi
+                else
+                  ROLLBACK_STATUS="failed"
+                  echo "::error::Post-rollback health check FAILED"
+                fi
+              else
+                rc=$?
+                if [ "$rc" = "2" ]; then
+                  ROLLBACK_STATUS="not_available"
+                else
+                  ROLLBACK_STATUS="failed"
+                fi
+              fi
+            fi
+            {
+              echo "ROLLBACK_ATTEMPTED=true"
+              echo "ROLLBACK_RESULT=$ROLLBACK_STATUS"
+            } >> "$GITHUB_ENV"
+            LOCAL_STATUS_JSON="${LOCAL_STATUS:-无响应}" PUBLIC_STATUS_JSON="${PUBLIC_STATUS:-skipped}" FAIL_REASON_JSON="$FAIL_REASON" ROLLBACK_STATUS_JSON="$ROLLBACK_STATUS" HEALTH_URL_JSON="$HEALTH_URL_VALUE" EXPECTED_JSON="$HEALTH_EXPECTED_STATUS_VALUE" python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          payload = {
+              "status": "failure",
+              "check_type": "http_health_check_v2",
+              "target": os.environ["HEALTH_URL_JSON"],
+              "expected_status": int(os.environ["EXPECTED_JSON"]),
+              "observed_status": os.environ["LOCAL_STATUS_JSON"],
+              "public_observed_status": os.environ["PUBLIC_STATUS_JSON"],
+              "rollback_attempted": True,
+              "rollback_result": os.environ["ROLLBACK_STATUS_JSON"],
+              "summary": os.environ["FAIL_REASON_JSON"],
+          }
+          Path("artifacts/release-smoke.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+          PY
+            exit 1
+          fi
+
+      - name: Run post-deploy script
+        if: inputs.post_deploy_script != ''
+        env:
+          SSH_HOST_VALUE: ${{ secrets.SSH_HOST }}
+          DEPLOY_USER_VALUE: ${{ inputs.deploy_user }}
+          SSH_PORT_VALUE: ${{ inputs.ssh_port }}
+          APP_DIR_VALUE: ${{ inputs.app_dir }}
+          POST_DEPLOY_SCRIPT_VALUE: ${{ inputs.post_deploy_script }}
+          HOST_LOCK_PATH: ${{ inputs.host_lock_path }}
+          HOST_LOCK_WAIT_SECONDS: ${{ inputs.host_lock_wait_seconds }}
+        run: |
+          set -euo pipefail
+          echo "DEPLOY_PHASE=post_deploy_script" >> "$GITHUB_ENV"
+          LOCK_OWNER="${GITHUB_REPOSITORY##*/}@${GITHUB_SHA:0:7}#run-${GITHUB_RUN_ID:-manual}:post-deploy"
+          printf -v q_lock '%q' "$HOST_LOCK_PATH"
+          printf -v q_wait '%q' "$HOST_LOCK_WAIT_SECONDS"
+          printf -v q_owner '%q' "$LOCK_OWNER"
+          printf -v q_app '%q' "$APP_DIR_VALUE"
+          printf -v q_rel '%q' "$DEPLOY_RELEASE_ID"
+          printf -v q_post '%q' "$POST_DEPLOY_SCRIPT_VALUE"
+          SSH_OPTS=(-i ~/.ssh/key.pem -p "$SSH_PORT_VALUE" -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15)
+          ssh "${SSH_OPTS[@]}" "${DEPLOY_USER_VALUE}@${SSH_HOST_VALUE}" \
+            "HOST_LOCK_PATH=$q_lock HOST_LOCK_WAIT_SECONDS=$q_wait HOST_LOCK_OWNER=$q_owner APP_DIR=$q_app RELEASE_ID=$q_rel POST_DEPLOY_SCRIPT=$q_post bash -s" <<'REMOTE'
+            set -euo pipefail
+            if [ -n "${HOST_LOCK_PATH:-}" ]; then
+              case "$HOST_LOCK_PATH" in
+                *.lock) HOST_LOCK_META="${HOST_LOCK_PATH%.lock}.meta" ;;
+                *) HOST_LOCK_META="${HOST_LOCK_PATH}.meta" ;;
+              esac
+              WAIT_SECS="${HOST_LOCK_WAIT_SECONDS:-300}"
+              case "$WAIT_SECS" in
+                ''|*[!0-9]*)
+                  echo "[host-lock] ERROR: host_lock_wait_seconds must be a non-negative integer (got: $WAIT_SECS)" >&2
+                  exit 2
+                  ;;
+              esac
+              mkdir -p "$(dirname "$HOST_LOCK_PATH")"
+              exec 8>"$HOST_LOCK_PATH"
+              if ! flock -w "$WAIT_SECS" 8; then
+                echo "[host-lock] ERROR: timed out after ${WAIT_SECS}s waiting for ${HOST_LOCK_PATH}" >&2
+                if [ -r "$HOST_LOCK_META" ]; then
+                  echo "[host-lock] current lock holder:" >&2
+                  cat "$HOST_LOCK_META" >&2 || true
+                fi
+                exit 1
+              fi
+              trap 'rm -f "$HOST_LOCK_META"' EXIT
+              printf 'owner=%s\npid=%s\nacquired_at=%s\n' \
+                "${HOST_LOCK_OWNER:-deploy}" "$$" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$HOST_LOCK_META"
+              export HOST_LOCK_HELD_PATH="$HOST_LOCK_PATH"
+            fi
+            (
+              set -euo pipefail
+              export APP_DIR RELEASE_ID RELEASE_DIR="${APP_DIR}/releases/${RELEASE_ID}"
+              cd "${APP_DIR}/current"
+              bash -euo pipefail -c "$POST_DEPLOY_SCRIPT"
+            )
+          REMOTE
+
+      - name: Prune old releases
+        env:
+          SSH_HOST_VALUE: ${{ secrets.SSH_HOST }}
+          DEPLOY_USER_VALUE: ${{ inputs.deploy_user }}
+          SSH_PORT_VALUE: ${{ inputs.ssh_port }}
+          APP_DIR_VALUE: ${{ inputs.app_dir }}
+          KEEP_RELEASES_VALUE: ${{ inputs.keep_releases }}
+        run: |
+          set -euo pipefail
+          echo "DEPLOY_PHASE=cleanup_releases" >> "$GITHUB_ENV"
+          printf -v q_app '%q' "$APP_DIR_VALUE"
+          printf -v q_keep '%q' "$KEEP_RELEASES_VALUE"
+          printf -v q_cur '%q' "$DEPLOY_RELEASE_ID"
+          printf -v q_prev '%q' "${DEPLOY_PREVIOUS_RELEASE:-}"
+          SSH_OPTS=(-i ~/.ssh/key.pem -p "$SSH_PORT_VALUE" -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15)
+          ssh "${SSH_OPTS[@]}" "${DEPLOY_USER_VALUE}@${SSH_HOST_VALUE}" \
+            "APP_DIR=$q_app KEEP_RELEASES=$q_keep CURRENT_RELEASE=$q_cur PREVIOUS_RELEASE=$q_prev bash -s" <<'REMOTE'
+            set -euo pipefail
+            KEEP="${KEEP_RELEASES:-5}"
+            case "$KEEP" in
+              ''|*[!0-9]*) KEEP=5 ;;
+            esac
+            if [ "$KEEP" -lt 2 ]; then
+              KEEP=2
+            fi
+            ACTIVE_NAME=""
+            if [ -L "${APP_DIR}/current" ]; then
+              ACTIVE_NAME="$(basename "$(readlink -f "${APP_DIR}/current")")"
+            fi
+            RELEASES_DIR="${APP_DIR}/releases"
+            [ -d "$RELEASES_DIR" ] || exit 0
+            COUNT=0
+            while IFS= read -r rel; do
+              [ -z "$rel" ] && continue
+              COUNT=$((COUNT + 1))
+              if [ "$COUNT" -le "$KEEP" ]; then
+                continue
+              fi
+              if [ "$rel" = "$ACTIVE_NAME" ] || [ "$rel" = "$CURRENT_RELEASE" ] || [ "$rel" = "$PREVIOUS_RELEASE" ]; then
+                continue
+              fi
+              rm -rf -- "${RELEASES_DIR}/${rel}"
+              echo "Pruned old release: ${rel}"
+            done < <(ls -1t "$RELEASES_DIR")
+          REMOTE
+
+      - name: Auto version tag
+        if: inputs.auto_tag
+        env:
+          TAG_PREFIX_VALUE: ${{ inputs.tag_prefix }}
+        run: |
+          set -euo pipefail
+          echo "DEPLOY_PHASE=auto_tag" >> "$GITHUB_ENV"
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          LATEST="$(git tag -l "${TAG_PREFIX_VALUE}*" --sort=-version:refname | head -1)"
+          if [ -z "$LATEST" ]; then
+            NEXT="${TAG_PREFIX_VALUE}0.1.0"
+          else
+            VERSION="${LATEST#"$TAG_PREFIX_VALUE"}"
+            MAJOR="$(echo "$VERSION" | cut -d. -f1)"
+            MINOR="$(echo "$VERSION" | cut -d. -f2)"
+            PATCH="$(echo "$VERSION" | cut -d. -f3)"
+            NEXT="${TAG_PREFIX_VALUE}${MAJOR}.${MINOR}.$((PATCH + 1))"
+          fi
+
+          SUBJECT="$(git log -1 --format=%s)"
+          git tag -a "$NEXT" -m "$NEXT - $SUBJECT"
+          git push origin "$NEXT"
+          echo "### Tagged $NEXT" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Mark deploy completed
+        id: finalize
+        if: always()
+        env:
+          JOB_STATUS_VALUE: ${{ job.status }}
+        run: |
+          if [ "$JOB_STATUS_VALUE" = "success" ]; then
+            echo "DEPLOY_PHASE=completed" >> "$GITHUB_ENV"
+            echo "deploy_status=success" >> "$GITHUB_OUTPUT"
+          else
+            echo "deploy_status=failure" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Write deploy report
+        if: always()
+        env:
+          DEPLOY_STATUS: ${{ job.status }}
+          WORKFLOWS_REPO: ${{ inputs.workflows_repository }}
+          WORKFLOWS_REF: ${{ inputs.workflows_ref }}
+          SUMMARY_SUBJECT: ${{ inputs.summary_subject }}
+          PUBLIC_URL_VALUE: ${{ inputs.public_url }}
+          HEALTH_URL_VALUE: ${{ inputs.health_url }}
+          SERVICE_NAME_VALUE: ${{ inputs.service_name }}
+          APP_DIR_VALUE: ${{ inputs.app_dir }}
+          RELEASE_NOTE_LLM_API_KEY: ${{ secrets.RELEASE_NOTE_LLM_API_KEY }}
+          RELEASE_NOTE_LLM_BASE_URL: ${{ inputs.release_note_llm_base_url || vars.RELEASE_NOTE_LLM_BASE_URL }}
+          RELEASE_NOTE_LLM_MODEL: ${{ inputs.release_note_llm_model || vars.RELEASE_NOTE_LLM_MODEL }}
+        run: |
+          set -euo pipefail
+          STATUS="$DEPLOY_STATUS"
+          if [ "$STATUS" != "success" ]; then
+            STATUS="failure"
+          fi
+          REPORT_WRITER="scripts/deploy/write_report.py"
+          if [ ! -f "$REPORT_WRITER" ]; then
+            REPORT_WRITER="$RUNNER_TEMP/write_report.py"
+            curl -fsSL "https://raw.githubusercontent.com/${WORKFLOWS_REPO}/${WORKFLOWS_REF}/scripts/deploy/write_report.py" -o "$REPORT_WRITER"
+          fi
+          python3 "$REPORT_WRITER" \
+            --output-dir artifacts \
+            --status "$STATUS" \
+            --action deploy \
+            --environment "${DEPLOY_ENVIRONMENT:-production}" \
+            --actor "${GITHUB_ACTOR:-}" \
+            --started-at "${DEPLOY_STARTED_AT:-}" \
+            --deploy-mode "${DEPLOY_MODE:-release-symlink}" \
+            --release-id "${DEPLOY_RELEASE_ID:-}" \
+            --previous-release "${DEPLOY_PREVIOUS_RELEASE:-}" \
+            --backup-summary "${DEPLOY_BACKUP_SUMMARY:-}" \
+            --rollback-command "${DEPLOY_ROLLBACK_COMMAND:-}" \
+            --rollback-url "${DEPLOY_ROLLBACK_URL:-}" \
+            --error-excerpt-file artifacts/error-excerpt.txt \
+            --subject "$SUMMARY_SUBJECT" \
+            --public-url "$PUBLIC_URL_VALUE" \
+            --health-url "$HEALTH_URL_VALUE" \
+            --service-name "$SERVICE_NAME_VALUE" \
+            --target-path "$APP_DIR_VALUE" \
+            --phase "${DEPLOY_PHASE:-unknown}" \
+            --rollback-attempted "${ROLLBACK_ATTEMPTED:-false}" \
+            --rollback-result "${ROLLBACK_RESULT:-}" \
+            --smoke-file artifacts/release-smoke.json \
+            --legacy-receipt deploy-receipt.txt
+          cat artifacts/deploy-report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Send deploy notifications
+        if: always() && (inputs.notify_feishu || inputs.notify_dm)
+        env:
+          WORKFLOWS_REPO: ${{ inputs.workflows_repository }}
+          WORKFLOWS_REF: ${{ inputs.workflows_ref }}
+          DEPLOY_NOTIFY_FEISHU: ${{ inputs.notify_feishu }}
+          DEPLOY_NOTIFY_DM: ${{ inputs.notify_dm }}
+          FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
+          FEISHU_WEBHOOK_SECRET: ${{ secrets.FEISHU_WEBHOOK_SECRET }}
+          FEISHU_APP_ID: ${{ secrets.FEISHU_APP_ID }}
+          FEISHU_APP_SECRET: ${{ secrets.FEISHU_APP_SECRET }}
+          FEISHU_RECEIVE_ID: ${{ secrets.FEISHU_RECEIVE_ID }}
+          FEISHU_CONFIG_PATH: ${{ inputs.notify_feishu_config_path }}
+          FEISHU_BOT_ID: ${{ inputs.notify_feishu_bot_id }}
+          DM_INTERNAL_TOKEN: ${{ secrets.DM_INTERNAL_TOKEN }}
+          DM_ENV_PATH: ${{ inputs.notify_dm_env_path }}
+          DM_NOTIFY_URL: ${{ inputs.notify_dm_url }}
+          DM_NOTIFY_SENDER_ID: ${{ inputs.notify_dm_sender_id }}
+          DM_NOTIFY_RECIPIENT_ID: ${{ inputs.notify_dm_recipient_id }}
+          SSH_HOST_VALUE: ${{ secrets.SSH_HOST }}
+          DEPLOY_USER_VALUE: ${{ inputs.deploy_user }}
+          SSH_PORT_VALUE: ${{ inputs.ssh_port }}
+        run: |
+          set +e
+          if [ ! -f artifacts/deploy-report.json ]; then
+            echo "deploy-report.json missing; skip deploy notifications"
+            exit 0
+          fi
+
+          NOTIFY_SCRIPT="scripts/deploy/notify_report.py"
+          if [ ! -f "$NOTIFY_SCRIPT" ]; then
+            NOTIFY_SCRIPT="$RUNNER_TEMP/notify_report.py"
+            curl -fsSL "https://raw.githubusercontent.com/${WORKFLOWS_REPO}/${WORKFLOWS_REF}/scripts/deploy/notify_report.py" -o "$NOTIFY_SCRIPT" || {
+              echo "failed to fetch notify_report.py; skip deploy notifications"
+              exit 0
+            }
+          fi
+
+          DIRECT_FEISHU="false"
+          REMOTE_FEISHU="false"
+          if [ "$DEPLOY_NOTIFY_FEISHU" = "true" ]; then
+            if [ -n "$FEISHU_WEBHOOK_URL" ] || { [ -n "$FEISHU_APP_ID" ] && [ -n "$FEISHU_APP_SECRET" ] && [ -n "$FEISHU_RECEIVE_ID" ]; }; then
+              DIRECT_FEISHU="true"
+            elif [ -n "$FEISHU_CONFIG_PATH" ]; then
+              REMOTE_FEISHU="true"
+            fi
+          fi
+
+          DIRECT_DM="false"
+          REMOTE_DM="false"
+          if [ "$DEPLOY_NOTIFY_DM" = "true" ]; then
+            if [ -n "$DM_INTERNAL_TOKEN" ] && [ -n "$DM_NOTIFY_URL" ]; then
+              DIRECT_DM="true"
+            elif [ -n "$DM_ENV_PATH" ]; then
+              REMOTE_DM="true"
+            fi
+          fi
+
+          if [ "$DIRECT_FEISHU" = "true" ] || [ "$DIRECT_DM" = "true" ]; then
+            DEPLOY_NOTIFY_FEISHU="$DIRECT_FEISHU" \
+            DEPLOY_NOTIFY_DM="$DIRECT_DM" \
+            FEISHU_CONFIG_PATH="" \
+            DM_ENV_PATH="" \
+            python3 "$NOTIFY_SCRIPT" --report-json artifacts/deploy-report.json --output-dir artifacts/notify-direct || true
+            cp artifacts/notify-direct/*.json artifacts/ 2>/dev/null || true
+          fi
+
+          if { [ "$REMOTE_FEISHU" = "true" ] || [ "$REMOTE_DM" = "true" ]; } && [ -f ~/.ssh/key.pem ] && [ -f ~/.ssh/known_hosts ]; then
+            SSH_OPTS=(-i ~/.ssh/key.pem -p "$SSH_PORT_VALUE" -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15)
+            SCP_OPTS=(-i ~/.ssh/key.pem -P "$SSH_PORT_VALUE" -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15)
+            SSH_TARGET="${DEPLOY_USER_VALUE}@${SSH_HOST_VALUE}"
+            REMOTE_DIR="/tmp/deploy-notify-${GITHUB_RUN_ID:-manual}"
+            ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "rm -rf '$REMOTE_DIR' && mkdir -p '$REMOTE_DIR/out'" || exit 0
+            scp "${SCP_OPTS[@]}" "$NOTIFY_SCRIPT" "$SSH_TARGET:$REMOTE_DIR/notify_report.py" >/dev/null 2>&1 || exit 0
+            scp "${SCP_OPTS[@]}" artifacts/deploy-report.json "$SSH_TARGET:$REMOTE_DIR/deploy-report.json" >/dev/null 2>&1 || exit 0
+
+            printf -v q_feishu '%q' "$REMOTE_FEISHU"
+            printf -v q_dm '%q' "$REMOTE_DM"
+            printf -v q_feishu_config '%q' "$FEISHU_CONFIG_PATH"
+            printf -v q_feishu_bot '%q' "$FEISHU_BOT_ID"
+            printf -v q_dm_env '%q' "$DM_ENV_PATH"
+            printf -v q_dm_url '%q' "$DM_NOTIFY_URL"
+            printf -v q_dm_sender '%q' "$DM_NOTIFY_SENDER_ID"
+            printf -v q_dm_recipient '%q' "$DM_NOTIFY_RECIPIENT_ID"
+
+            remote_env="DEPLOY_NOTIFY_FEISHU=$q_feishu DEPLOY_NOTIFY_DM=$q_dm"
+            remote_env="$remote_env FEISHU_CONFIG_PATH=$q_feishu_config FEISHU_BOT_ID=$q_feishu_bot"
+            remote_env="$remote_env DM_ENV_PATH=$q_dm_env DM_NOTIFY_URL=$q_dm_url"
+            remote_env="$remote_env DM_NOTIFY_SENDER_ID=$q_dm_sender DM_NOTIFY_RECIPIENT_ID=$q_dm_recipient"
+            ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "$remote_env python3 '$REMOTE_DIR/notify_report.py' --report-json '$REMOTE_DIR/deploy-report.json' --output-dir '$REMOTE_DIR/out'" || true
+            scp "${SCP_OPTS[@]}" "$SSH_TARGET:$REMOTE_DIR/out/*.json" artifacts/ >/dev/null 2>&1 || true
+            ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "rm -rf '$REMOTE_DIR'" >/dev/null 2>&1 || true
+          fi
+          exit 0
+
+      - name: Upload deploy receipt
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: deploy-receipt
+          path: |
+            artifacts
+            deploy-receipt.txt
+          if-no-files-found: ignore
