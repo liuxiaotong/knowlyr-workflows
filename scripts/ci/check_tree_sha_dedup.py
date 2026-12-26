@@ -25,14 +25,14 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import datetime as dt
+import http.client
 import json
 import os
 import re
+import ssl
 import subprocess
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -102,26 +102,46 @@ class GitHubClient:
         if remaining <= 0.1:
             raise GitHubApiError("total_timeout_exceeded")
         timeout = min(self.per_request_timeout, remaining)
-        url = f"{self.api_url}{path}"
-        req = urllib.request.Request(
-            url,
-            headers={
-                "Accept": "application/vnd.github+json",
-                "Authorization": f"Bearer {self.token}",
-                "X-GitHub-Api-Version": "2022-11-28",
-                "User-Agent": "knowlyr-ci-tree-sha-dedup/1",
-            },
-            method="GET",
-        )
+        parsed = urllib.parse.urlsplit(self.api_url)
+        scheme = parsed.scheme.lower()
+        host = parsed.hostname or ""
+        if not host:
+            raise GitHubApiError("invalid_api_url")
+        base_path = parsed.path.rstrip("/")
+        req_path = f"{base_path}{path}"
+        headers = {
+            "Accept": "application/vnd.github+json",
+            "Authorization": f"Bearer {self.token}",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "knowlyr-ci-tree-sha-dedup/1",
+        }
+        if scheme == "https":
+            conn: http.client.HTTPConnection = http.client.HTTPSConnection(
+                host,
+                port=parsed.port or 443,
+                timeout=timeout,
+                context=ssl.create_default_context(),
+            )
+        elif scheme == "http" and host in ("127.0.0.1", "localhost"):
+            conn = http.client.HTTPConnection(
+                host,
+                port=parsed.port or 80,
+                timeout=timeout,
+            )
+        else:
+            raise GitHubApiError(f"unsupported_api_scheme:{scheme}")
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                if resp.status != 200:
-                    raise GitHubApiError(f"http_status_{resp.status}")
-                raw = resp.read().decode("utf-8")
-        except urllib.error.HTTPError as exc:
-            raise GitHubApiError(f"http_error_{exc.code}") from exc
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            conn.request("GET", req_path, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read().decode("utf-8")
+            if resp.status != 200:
+                raise GitHubApiError(f"http_error_{resp.status}")
+        except GitHubApiError:
+            raise
+        except (http.client.HTTPException, TimeoutError, OSError) as exc:
             raise GitHubApiError(f"network_error:{type(exc).__name__}") from exc
+        finally:
+            conn.close()
         try:
             return json.loads(raw)
         except json.JSONDecodeError as exc:
