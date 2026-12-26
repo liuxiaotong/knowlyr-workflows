@@ -274,6 +274,129 @@ class V2WorkflowBehaviorTests(unittest.TestCase):
             self.assertNotEqual(res_bad.returncode, 0)
             self.assertIn("unsafe shared_links", res_bad.stderr)
 
+    def test_python_v2_shared_hashed_venv_hit_miss_rollback_and_prune(self) -> None:
+        venv_block = _find_remote_block("reusable-deploy-python-v2.yml", "Link shared paths and build per-release venv")
+        prune_block = _find_remote_block("reusable-deploy-python-v2.yml", "Prune old releases")
+        with tempfile.TemporaryDirectory(prefix="v2-py-shared-venv-") as td:
+            tmp = Path(td)
+            bin_dir = tmp / "bin"
+            bin_dir.mkdir()
+            _write_flock_shim(bin_dir)
+            install_log = tmp / "install.log"
+            app_dir = tmp / "app"
+            env_base = {**os.environ, "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}"}
+
+            def run_venv(release_id: str, req_text: str, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+                rel_dir = app_dir / "releases" / release_id
+                rel_dir.mkdir(parents=True, exist_ok=True)
+                if req_text:
+                    (rel_dir / "requirements.txt").write_text(req_text, encoding="utf-8")
+                env = {
+                    **env_base,
+                    "APP_DIR": str(app_dir),
+                    "RELEASE_ID": release_id,
+                    "PREVIOUS_RELEASE": "",
+                    "SHARED_LINKS": "",
+                    "ENV_FILE_PATH": "",
+                    "PYTHON_BIN": sys.executable,
+                    "VENV_COMMAND": 'mkdir -p "$TARGET_VENV/bin" && printf "#!/bin/sh\\nexport VIRTUAL_ENV=%s\\n" "$TARGET_VENV" > "$TARGET_VENV/bin/activate"',
+                    "VENV_STRATEGY": "shared-hashed",
+                    "VENV_HASH_FILES": "requirements.txt",
+                    "VENV_USE_UV": "false",
+                    "VENV_CACHE_DIR": "",
+                    "VENV_POST_INSTALL_COMMAND": "",
+                    "INSTALL_COMMAND": f'echo "$RELEASE_ID:$VIRTUAL_ENV" >> "{install_log}"',
+                    "PRE_DEPLOY_SCRIPT": "",
+                }
+                if extra_env:
+                    env.update(extra_env)
+                return subprocess.run(["bash", "-s"], input=venv_block, text=True, capture_output=True, env=env)
+
+            # 1. Cache miss builds immutable shared venv and writes .ready.
+            r1 = run_venv("rel-1", "fastapi==0.115.0\n")
+            self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+            self.assertIn("SHARED_VENV_STATUS=built", r1.stdout)
+            h1 = re.search(r"SHARED_VENV_HASH=([0-9a-f]+)", r1.stdout)
+            self.assertIsNotNone(h1)
+            assert h1 is not None
+            venv1 = app_dir / "shared" / "venvs" / h1.group(1)
+            self.assertTrue((venv1 / ".ready").is_file())
+            self.assertTrue((app_dir / "releases" / "rel-1" / ".venv").is_symlink())
+            self.assertEqual((app_dir / "releases" / "rel-1" / ".venv").resolve(), venv1.resolve())
+            self.assertEqual(len(install_log.read_text(encoding="utf-8").splitlines()), 1)
+
+            # 2. Second release with identical requirements hits cache without re-running install.
+            r2 = run_venv("rel-2", "fastapi==0.115.0\n")
+            self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+            self.assertIn("SHARED_VENV_STATUS=hit", r2.stdout)
+            self.assertEqual((app_dir / "releases" / "rel-2" / ".venv").resolve(), venv1.resolve())
+            self.assertEqual(len(install_log.read_text(encoding="utf-8").splitlines()), 1)
+
+            # 3. Third release with updated requirements builds a new hash while preserving venv1 for rollback.
+            r3 = run_venv("rel-3", "fastapi==0.116.0\n")
+            self.assertEqual(r3.returncode, 0, r3.stdout + r3.stderr)
+            self.assertIn("SHARED_VENV_STATUS=built", r3.stdout)
+            h3 = re.search(r"SHARED_VENV_HASH=([0-9a-f]+)", r3.stdout)
+            self.assertIsNotNone(h3)
+            assert h3 is not None
+            self.assertNotEqual(h1.group(1), h3.group(1))
+            venv3 = app_dir / "shared" / "venvs" / h3.group(1)
+            self.assertTrue((venv1 / ".ready").is_file())
+            self.assertTrue((venv3 / ".ready").is_file())
+            self.assertEqual(len(install_log.read_text(encoding="utf-8").splitlines()), 2)
+
+            # 4. Failed install cleans up incomplete venv directory and leaves no .ready marker.
+            r_fail = run_venv("rel-fail", "broken-pkg==9.9.9\n", {"INSTALL_COMMAND": "exit 1"})
+            self.assertNotEqual(r_fail.returncode, 0)
+            leftovers = [p for p in (app_dir / "shared" / "venvs").iterdir() if p.is_dir() and not p.name.startswith(".")]
+            self.assertEqual(sorted(p.name for p in leftovers), sorted([h1.group(1), h3.group(1)]))
+
+            # 5. Missing hash files safely falls back to per-release venv.
+            r_fb = run_venv(
+                "rel-fallback",
+                "",
+                {
+                    "VENV_COMMAND": "mkdir -p .venv/bin && printf '#!/bin/sh\\n' > .venv/bin/activate",
+                    "INSTALL_COMMAND": "echo fallback-ok",
+                },
+            )
+            self.assertEqual(r_fb.returncode, 0, r_fb.stdout + r_fb.stderr)
+            self.assertIn("falling back to per-release venv", r_fb.stderr)
+            self.assertFalse((app_dir / "releases" / "rel-fallback" / ".venv").is_symlink())
+
+            # 6. Invalid strategy fails closed.
+            r_bad = run_venv("rel-bad", "fastapi==0.115.0\n", {"VENV_STRATEGY": "bogus"})
+            self.assertNotEqual(r_bad.returncode, 0)
+            self.assertIn("unsupported venv_strategy", r_bad.stderr)
+
+            # 7. Prune removes old releases AND unreferenced (read-only) shared venvs while keeping referenced ones.
+            # Set mtimes so rel-4/rel-3 are newest, rel-1/rel-2 are oldest and pruned.
+            r4 = run_venv("rel-4", "fastapi==0.116.0\n")
+            self.assertEqual(r4.returncode, 0, r4.stdout + r4.stderr)
+            for idx, name in enumerate(("rel-1", "rel-2", "rel-fail", "rel-fallback", "rel-bad", "rel-3", "rel-4"), start=1):
+                p = app_dir / "releases" / name
+                if p.exists():
+                    os.utime(p, (idx * 1000, idx * 1000))
+            (app_dir / "current").symlink_to(app_dir / "releases" / "rel-4")
+
+            res_prune = subprocess.run(
+                ["bash", "-s"],
+                input=prune_block,
+                text=True,
+                capture_output=True,
+                env={
+                    **env_base,
+                    "APP_DIR": str(app_dir),
+                    "KEEP_RELEASES": "2",
+                    "CURRENT_RELEASE": "rel-4",
+                    "PREVIOUS_RELEASE": "rel-3",
+                },
+            )
+            self.assertEqual(res_prune.returncode, 0, res_prune.stdout + res_prune.stderr)
+            self.assertFalse(venv1.exists(), "Unreferenced read-only shared venv should be pruned")
+            self.assertTrue(venv3.exists(), "Referenced shared venv must be preserved")
+            self.assertIn(f"Pruned unreferenced shared venv: {h1.group(1)}", res_prune.stdout)
+
     def test_python_v2_sqlite_wal_hot_backup_and_retention(self) -> None:
         block = _find_remote_block("reusable-deploy-python-v2.yml", "Run pre-migration backup hook")
         with tempfile.TemporaryDirectory(prefix="v2-py-sqlite-") as td:

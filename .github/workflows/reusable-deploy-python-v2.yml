@@ -66,7 +66,32 @@ on:
         type: string
         default: "python3"
       venv_command:
-        description: "Optional custom command to create per-release .venv inside the release directory"
+        description: "Optional custom command to create .venv inside the release directory"
+        required: false
+        type: string
+        default: ""
+      venv_strategy:
+        description: "Virtualenv strategy: 'per-release' (default, isolated .venv per release) or 'shared-hashed' (content-addressed <app_dir>/shared/venvs/<hash> symlinked into release)"
+        required: false
+        type: string
+        default: "per-release"
+      venv_hash_files:
+        description: "Comma-separated dependency files relative to release directory hashed for shared-hashed venv key"
+        required: false
+        type: string
+        default: "requirements.txt,uv.lock,pyproject.toml"
+      venv_use_uv:
+        description: "When venv_strategy is 'shared-hashed', use uv if installed on the target host (auto-falls back to python -m venv / pip when uv is absent)"
+        required: false
+        type: boolean
+        default: true
+      venv_cache_dir:
+        description: "Optional remote wheel/package cache directory used when building a new shared-hashed venv (defaults to <app_dir>/shared/.cache)"
+        required: false
+        type: string
+        default: ""
+      venv_post_install_command:
+        description: "Optional per-release command run after .venv is ready (e.g. py_compile or thin editable install)"
         required: false
         type: string
         default: ""
@@ -514,6 +539,11 @@ jobs:
           ENV_FILE_PATH_VALUE: ${{ inputs.env_file_path }}
           PYTHON_BIN_VALUE: ${{ inputs.python_bin }}
           VENV_COMMAND_VALUE: ${{ inputs.venv_command }}
+          VENV_STRATEGY_VALUE: ${{ inputs.venv_strategy }}
+          VENV_HASH_FILES_VALUE: ${{ inputs.venv_hash_files }}
+          VENV_USE_UV_VALUE: ${{ inputs.venv_use_uv }}
+          VENV_CACHE_DIR_VALUE: ${{ inputs.venv_cache_dir }}
+          VENV_POST_INSTALL_COMMAND_VALUE: ${{ inputs.venv_post_install_command }}
           INSTALL_COMMAND_VALUE: ${{ inputs.install_command }}
           PRE_DEPLOY_SCRIPT_VALUE: ${{ inputs.pre_deploy_script }}
         run: |
@@ -526,11 +556,16 @@ jobs:
           printf -v q_env_file '%q' "$ENV_FILE_PATH_VALUE"
           printf -v q_py '%q' "$PYTHON_BIN_VALUE"
           printf -v q_venv_cmd '%q' "$VENV_COMMAND_VALUE"
+          printf -v q_venv_strategy '%q' "$VENV_STRATEGY_VALUE"
+          printf -v q_venv_hash_files '%q' "$VENV_HASH_FILES_VALUE"
+          printf -v q_venv_use_uv '%q' "$VENV_USE_UV_VALUE"
+          printf -v q_venv_cache_dir '%q' "$VENV_CACHE_DIR_VALUE"
+          printf -v q_venv_post '%q' "$VENV_POST_INSTALL_COMMAND_VALUE"
           printf -v q_install '%q' "$INSTALL_COMMAND_VALUE"
           printf -v q_pre '%q' "$PRE_DEPLOY_SCRIPT_VALUE"
           SSH_OPTS=(-i ~/.ssh/key.pem -p "$SSH_PORT_VALUE" -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15)
           ssh "${SSH_OPTS[@]}" "${DEPLOY_USER_VALUE}@${SSH_HOST_VALUE}" \
-            "APP_DIR=$q_app RELEASE_ID=$q_rel PREVIOUS_RELEASE=$q_prev SHARED_LINKS=$q_links ENV_FILE_PATH=$q_env_file PYTHON_BIN=$q_py VENV_COMMAND=$q_venv_cmd INSTALL_COMMAND=$q_install PRE_DEPLOY_SCRIPT=$q_pre bash -s" <<'REMOTE'
+            "APP_DIR=$q_app RELEASE_ID=$q_rel PREVIOUS_RELEASE=$q_prev SHARED_LINKS=$q_links ENV_FILE_PATH=$q_env_file PYTHON_BIN=$q_py VENV_COMMAND=$q_venv_cmd VENV_STRATEGY=$q_venv_strategy VENV_HASH_FILES=$q_venv_hash_files VENV_USE_UV=$q_venv_use_uv VENV_CACHE_DIR=$q_venv_cache_dir VENV_POST_INSTALL_COMMAND=$q_venv_post INSTALL_COMMAND=$q_install PRE_DEPLOY_SCRIPT=$q_pre bash -s" <<'REMOTE'
             set -euo pipefail
             RELEASE_DIR="${APP_DIR}/releases/${RELEASE_ID}"
             cd "$RELEASE_DIR"
@@ -561,19 +596,209 @@ jobs:
               done
             fi
 
-            if [ -n "$VENV_COMMAND" ]; then
-              bash -euo pipefail -c "$VENV_COMMAND"
+            EFFECTIVE_STRATEGY="${VENV_STRATEGY:-per-release}"
+            VENV_HASH_FILES="${VENV_HASH_FILES:-requirements.txt,uv.lock,pyproject.toml}"
+            VENV_USE_UV="${VENV_USE_UV:-true}"
+            VENV_CACHE_DIR="${VENV_CACHE_DIR:-}"
+            VENV_POST_INSTALL_COMMAND="${VENV_POST_INSTALL_COMMAND:-}"
+
+            case "$EFFECTIVE_STRATEGY" in
+              per-release|shared-hashed) ;;
+              *)
+                echo "ERROR: unsupported venv_strategy: ${EFFECTIVE_STRATEGY} (expected per-release or shared-hashed)" >&2
+                exit 2
+                ;;
+            esac
+
+            if [ "$EFFECTIVE_STRATEGY" = "shared-hashed" ] && [ -n "$VENV_COMMAND" ]; then
+              case "$VENV_COMMAND" in
+                *TARGET_VENV*) ;;
+                *)
+                  echo "NOTICE: custom venv_command does not reference TARGET_VENV; falling back to per-release venv" >&2
+                  EFFECTIVE_STRATEGY="per-release"
+                  ;;
+              esac
+            fi
+
+            REQ_HASH=""
+            if [ "$EFFECTIVE_STRATEGY" = "shared-hashed" ]; then
+              REQ_HASH="$("$PYTHON_BIN" - "$VENV_HASH_FILES" "$VENV_COMMAND" "$INSTALL_COMMAND" <<'PY'
+          import hashlib
+          import os
+          import pathlib
+          import sys
+
+          hash_files_raw = sys.argv[1]
+          venv_cmd = sys.argv[2]
+          install_cmd = sys.argv[3]
+          release_root = pathlib.Path.cwd().resolve()
+
+          entries = [item.strip() for item in hash_files_raw.split(",") if item.strip()]
+          matched = []
+          for rel in entries:
+              if rel.startswith("/") or ".." in pathlib.PurePosixPath(rel).parts:
+                  print(f"ERROR: unsafe venv_hash_files entry: {rel}", file=sys.stderr)
+                  sys.exit(2)
+              candidate = (release_root / rel).resolve()
+              try:
+                  candidate.relative_to(release_root)
+              except ValueError:
+                  print(f"ERROR: venv_hash_files escapes release dir: {rel}", file=sys.stderr)
+                  sys.exit(2)
+              if candidate.is_file():
+                  matched.append((rel, candidate))
+
+          if not matched:
+              print("")
+              sys.exit(0)
+
+          h = hashlib.sha256()
+          h.update(f"py={sys.version_info[0]}.{sys.version_info[1]}.{sys.version_info[2]}\n".encode("utf-8"))
+          h.update(f"exe={os.path.realpath(sys.executable)}\n".encode("utf-8"))
+          h.update(f"venv_cmd={venv_cmd}\n".encode("utf-8"))
+          h.update(f"install_cmd={install_cmd}\n".encode("utf-8"))
+          for rel, path in sorted(matched):
+              h.update(f"file={rel}\n".encode("utf-8"))
+              h.update(path.read_bytes())
+              h.update(b"\n---EOF---\n")
+          print(h.hexdigest()[:24])
+          PY
+              )"
+              if [ -z "$REQ_HASH" ]; then
+                echo "NOTICE: no matching venv_hash_files (${VENV_HASH_FILES}) found in release; falling back to per-release venv" >&2
+                EFFECTIVE_STRATEGY="per-release"
+              fi
+            fi
+
+            if [ "$EFFECTIVE_STRATEGY" = "shared-hashed" ]; then
+              VENVS_ROOT="${APP_DIR}/shared/venvs"
+              TARGET_VENV="${VENVS_ROOT}/${REQ_HASH}"
+              READY_FILE="${TARGET_VENV}/.ready"
+              LOCK_FILE="${VENVS_ROOT}/.build-${REQ_HASH}.lock"
+              CACHE_ROOT="${VENV_CACHE_DIR:-${APP_DIR}/shared/.cache}"
+              mkdir -p "$VENVS_ROOT" "$CACHE_ROOT/uv" "$CACHE_ROOT/pip"
+
+              if [ -f "$READY_FILE" ] && [ -f "${TARGET_VENV}/bin/activate" ]; then
+                rm -rf "${RELEASE_DIR}/.venv"
+                ln -sfn "$TARGET_VENV" "${RELEASE_DIR}/.venv"
+                echo "SHARED_VENV_STATUS=hit"
+                echo "SHARED_VENV_HASH=${REQ_HASH}"
+                echo "Reused immutable shared venv: ${TARGET_VENV}"
+              else
+                build_shared_venv() {
+                  if [ -f "$READY_FILE" ] && [ -f "${TARGET_VENV}/bin/activate" ]; then
+                    echo "SHARED_VENV_STATUS=hit"
+                    echo "SHARED_VENV_HASH=${REQ_HASH}"
+                    echo "Reused immutable shared venv after lock: ${TARGET_VENV}"
+                    return 0
+                  fi
+                  if [ -e "$TARGET_VENV" ]; then
+                    chmod -R u+w "$TARGET_VENV" 2>/dev/null || true
+                    rm -rf -- "$TARGET_VENV"
+                  fi
+                  cleanup_incomplete_venv() {
+                    if [ ! -f "$READY_FILE" ] && [ -e "$TARGET_VENV" ]; then
+                      chmod -R u+w "$TARGET_VENV" 2>/dev/null || true
+                      rm -rf -- "$TARGET_VENV"
+                    fi
+                  }
+                  trap cleanup_incomplete_venv ERR
+
+                  export UV_CACHE_DIR="${CACHE_ROOT}/uv"
+                  export PIP_CACHE_DIR="${CACHE_ROOT}/pip"
+                  export UV_LINK_MODE="hardlink"
+
+                  USE_UV="0"
+                  if [ "$VENV_USE_UV" = "true" ] && [ -z "$VENV_COMMAND" ] && command -v uv >/dev/null 2>&1; then
+                    USE_UV="1"
+                  fi
+
+                  if [ -n "$VENV_COMMAND" ]; then
+                    export TARGET_VENV
+                    bash -euo pipefail -c "$VENV_COMMAND"
+                  elif [ "$USE_UV" = "1" ]; then
+                    uv venv --python "$PYTHON_BIN" "$TARGET_VENV"
+                  else
+                    "$PYTHON_BIN" -m venv "$TARGET_VENV"
+                  fi
+
+                  if [ ! -f "${TARGET_VENV}/bin/activate" ]; then
+                    echo "ERROR: shared virtualenv ${TARGET_VENV}/bin/activate was not created" >&2
+                    cleanup_incomplete_venv
+                    exit 1
+                  fi
+
+                  # shellcheck disable=SC1091
+                  source "${TARGET_VENV}/bin/activate"
+                  if [ -n "$INSTALL_COMMAND" ]; then
+                    if [ "$USE_UV" = "1" ] && [[ "$INSTALL_COMMAND" =~ ^pip[[:space:]]+install[[:space:]]+(--no-cache-dir[[:space:]]+)?-r[[:space:]]+([A-Za-z0-9._/-]+)$ ]]; then
+                      REQ_FILE="${BASH_REMATCH[2]}"
+                      uv pip install --python "${TARGET_VENV}/bin/python" --link-mode=hardlink -r "$REQ_FILE"
+                    else
+                      bash -euo pipefail -c "$INSTALL_COMMAND"
+                    fi
+                  fi
+
+                  printf 'hash=%s\nrelease=%s\ncreated_at=%s\n' \
+                    "$REQ_HASH" "$RELEASE_ID" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "${READY_FILE}.tmp.$$"
+                  mv -f "${READY_FILE}.tmp.$$" "$READY_FILE"
+                  chmod -R a-w "$TARGET_VENV" 2>/dev/null || true
+                  trap - ERR
+                  echo "SHARED_VENV_STATUS=built"
+                  echo "SHARED_VENV_HASH=${REQ_HASH}"
+                  echo "Built immutable shared venv: ${TARGET_VENV}"
+                }
+
+                if command -v flock >/dev/null 2>&1; then
+                  (
+                    exec 9>"$LOCK_FILE"
+                    if ! flock -w 600 9; then
+                      echo "ERROR: timed out waiting for shared venv build lock: ${LOCK_FILE}" >&2
+                      exit 1
+                    fi
+                    build_shared_venv
+                  )
+                else
+                  LOCK_DIR="${LOCK_FILE}.d"
+                  LOCK_DEADLINE=$(( $(date +%s) + 600 ))
+                  while ! mkdir "$LOCK_DIR" 2>/dev/null; do
+                    if [ "$(date +%s)" -ge "$LOCK_DEADLINE" ]; then
+                      echo "ERROR: timed out waiting for shared venv build lock: ${LOCK_DIR}" >&2
+                      exit 1
+                    fi
+                    sleep 1
+                  done
+                  trap 'rmdir "$LOCK_DIR" 2>/dev/null || true' EXIT
+                  build_shared_venv
+                  rmdir "$LOCK_DIR" 2>/dev/null || true
+                  trap - EXIT
+                fi
+
+                rm -rf "${RELEASE_DIR}/.venv"
+                ln -sfn "$TARGET_VENV" "${RELEASE_DIR}/.venv"
+              fi
+              # shellcheck disable=SC1091
+              source "${RELEASE_DIR}/.venv/bin/activate"
             else
-              "$PYTHON_BIN" -m venv .venv
+              if [ -n "$VENV_COMMAND" ]; then
+                bash -euo pipefail -c "$VENV_COMMAND"
+              else
+                "$PYTHON_BIN" -m venv .venv
+              fi
+              if [ ! -f ".venv/bin/activate" ]; then
+                echo "ERROR: per-release virtualenv .venv/bin/activate was not created" >&2
+                exit 1
+              fi
+              # shellcheck disable=SC1091
+              source .venv/bin/activate
+              if [ -n "$INSTALL_COMMAND" ]; then
+                bash -euo pipefail -c "$INSTALL_COMMAND"
+              fi
             fi
-            if [ ! -f ".venv/bin/activate" ]; then
-              echo "ERROR: per-release virtualenv .venv/bin/activate was not created" >&2
-              exit 1
-            fi
-            # shellcheck disable=SC1091
-            source .venv/bin/activate
-            if [ -n "$INSTALL_COMMAND" ]; then
-              bash -euo pipefail -c "$INSTALL_COMMAND"
+
+            if [ -n "$VENV_POST_INSTALL_COMMAND" ]; then
+              export APP_DIR RELEASE_DIR RELEASE_ID PREVIOUS_RELEASE
+              bash -euo pipefail -c "$VENV_POST_INSTALL_COMMAND"
             fi
 
             if [ -n "$PRE_DEPLOY_SCRIPT" ]; then
@@ -1287,6 +1512,58 @@ jobs:
               rm -rf -- "${RELEASES_DIR}/${rel}"
               echo "Pruned old release: ${rel}"
             done < <(ls -1t "$RELEASES_DIR")
+
+            VENVS_ROOT="${APP_DIR}/shared/venvs"
+            if [ -d "$VENVS_ROOT" ]; then
+              REF_FILE="$(mktemp)"
+              trap 'rm -f "$REF_FILE"' EXIT
+              for candidate in "${APP_DIR}/current/.venv" "${RELEASES_DIR}"/*/.venv; do
+                if [ -L "$candidate" ]; then
+                  resolved="$(readlink -f "$candidate" 2>/dev/null || true)"
+                  if [ -n "$resolved" ]; then
+                    printf '%s\n' "$resolved" >> "$REF_FILE"
+                  fi
+                fi
+              done
+              for vdir in "${VENVS_ROOT}"/*; do
+                [ -d "$vdir" ] || continue
+                vname="$(basename "$vdir")"
+                case "$vname" in
+                  .*) continue ;;
+                esac
+                vreal="$(readlink -f "$vdir" 2>/dev/null || printf '%s' "$vdir")"
+                if [ -s "$REF_FILE" ] && grep -Fxq "$vreal" "$REF_FILE"; then
+                  continue
+                fi
+                lock_file="${VENVS_ROOT}/.build-${vname}.lock"
+                if command -v flock >/dev/null 2>&1; then
+                  (
+                    exec 9>"$lock_file"
+                    if ! flock -n 9; then
+                      exit 0
+                    fi
+                    if [ -s "$REF_FILE" ] && grep -Fxq "$vreal" "$REF_FILE"; then
+                      exit 0
+                    fi
+                    chmod -R u+w "$vdir" 2>/dev/null || true
+                    rm -rf -- "$vdir"
+                    echo "Pruned unreferenced shared venv: ${vname}"
+                  )
+                  if [ ! -e "$vdir" ]; then
+                    rm -f -- "$lock_file"
+                  fi
+                else
+                  if [ -d "${lock_file}.d" ]; then
+                    continue
+                  fi
+                  chmod -R u+w "$vdir" 2>/dev/null || true
+                  rm -rf -- "$vdir"
+                  echo "Pruned unreferenced shared venv: ${vname}"
+                fi
+              done
+              rm -f "$REF_FILE"
+              trap - EXIT
+            fi
           REMOTE
 
       - name: Auto version tag
