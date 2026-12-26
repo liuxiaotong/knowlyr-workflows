@@ -96,6 +96,12 @@ jobs:
       public_url: https://api.example.com
       public_health_url: https://api.example.com/healthz
       shared_links: ".env,data"
+      # Optional P1.2 content-addressed venv reuse (<app_dir>/shared/venvs/<hash>):
+      # Set venv_strategy: shared-hashed to symlink immutable shared venvs across releases
+      # when lock/requirements files are unchanged (instant rollback: switch back to per-release).
+      # venv_strategy: shared-hashed
+      # venv_hash_files: "requirements.txt,uv.lock,pyproject.toml"
+      # venv_use_uv: true
       install_command: "pip install --no-cache-dir -r requirements.txt"
       # Enable ONE of the built-in backup hooks when database state exists:
       # pg_backup_dsn_env: DATABASE_URL
