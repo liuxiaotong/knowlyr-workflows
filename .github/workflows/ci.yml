@@ -73,8 +73,8 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Compile deploy scripts
-        run: python3 -m py_compile scripts/deploy/write_report.py scripts/deploy/notify_report.py
+      - name: Compile deploy and CI scripts
+        run: python3 -m py_compile scripts/deploy/write_report.py scripts/deploy/notify_report.py scripts/ci/check_tree_sha_dedup.py
 
       - name: Run deploy script tests
         run: python3 -m unittest discover -s tests -p 'test_*.py'

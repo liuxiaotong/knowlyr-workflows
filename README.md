@@ -29,6 +29,7 @@ Existing v1 workflows remain unchanged to preserve compatibility for current cal
 
 - `scripts/deploy/write_report.py` — Generates structured `deploy-report.json`, Markdown summaries (`deploy-report.md`), and channel-ready text payloads (environment badge, PR/commit details, actor, duration, backup summary, and one-click rollback hints).
 - `scripts/deploy/notify_report.py` — Delivers native interactive Feishu cards (via custom bot webhook or Open API) and optional internal receipt cards with non-fatal error handling and `--dry-run` support.
+- `scripts/ci/check_tree_sha_dedup.py` — Fail-closed `push: main` duplicate-CI guard: skips redundant unit tests only when the pushed commit matches a green PR within 2 hours with an identical Git Tree SHA (including merge-test tree ancestry proof) and unchanged workflow files; unconditionally refuses to skip deploy/release/security workflows.
 
 ## Local Validation
 
