@@ -163,6 +163,114 @@ class V2WorkflowContractTests(unittest.TestCase):
         self.assertIn("with.concurrency_group", doc_text)
         self.assertNotRegex(doc_text, r"(?m)^concurrency:\s*$")
 
+    def test_deploy_templates_use_checksum_and_no_times_with_link_dest(self) -> None:
+        checks = {
+            "reusable-deploy-static.yml": "rsync -avzc --no-times --no-owner --no-group --delete",
+            "reusable-deploy-python-v2.yml": "rsync -azc --no-times --no-owner --no-group --delete",
+            "reusable-deploy-nextjs-v2.yml": "rsync -azc --no-times --no-owner --no-group --delete",
+        }
+        for filename, expected_cmd in checks.items():
+            text = (WORKFLOWS / filename).read_text(encoding="utf-8")
+            with self.subTest(workflow=filename):
+                self.assertIn(expected_cmd, text)
+                self.assertIn("--link-dest=", text)
+
+    def test_python_v2_shared_hashed_uv_mirror_translation_seed_and_no_bytecode(self) -> None:
+        venv_block = _find_remote_block("reusable-deploy-python-v2.yml", "Link shared paths and build per-release venv")
+        with tempfile.TemporaryDirectory(prefix="v2-py-uv-") as td:
+            tmp = Path(td)
+            bin_dir = tmp / "bin"
+            bin_dir.mkdir()
+            _write_flock_shim(bin_dir)
+            uv_log = tmp / "uv.log"
+            _write_stub(
+                bin_dir,
+                "uv",
+                f'''echo "uv $*" >> "{uv_log}"
+if [ "$1" = "venv" ]; then
+  target="${{@: -1}}"
+  mkdir -p "$target/bin" "$target/lib"
+  printf '#!/bin/sh\\nexport VIRTUAL_ENV=%s\\n' "$target" > "$target/bin/activate"
+  printf '#!/bin/sh\\nexit 0\\n' > "$target/bin/python"
+  chmod +x "$target/bin/python"
+fi''',
+            )
+            app_dir = tmp / "app"
+            rel1 = app_dir / "releases" / "rel-mirror"
+            rel1.mkdir(parents=True)
+            (rel1 / "requirements.txt").write_text("fastapi==0.115.0\n", encoding="utf-8")
+            post_env_log = tmp / "post_env.log"
+            env_base = {**os.environ, "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}"}
+
+            res1 = subprocess.run(
+                ["bash", "-s"],
+                input=venv_block,
+                text=True,
+                capture_output=True,
+                env={
+                    **env_base,
+                    "APP_DIR": str(app_dir),
+                    "RELEASE_ID": "rel-mirror",
+                    "PREVIOUS_RELEASE": "",
+                    "SHARED_LINKS": "",
+                    "ENV_FILE_PATH": "",
+                    "PYTHON_BIN": sys.executable,
+                    "VENV_COMMAND": "",
+                    "VENV_STRATEGY": "shared-hashed",
+                    "VENV_HASH_FILES": "requirements.txt",
+                    "VENV_USE_UV": "true",
+                    "VENV_CACHE_DIR": "",
+                    "VENV_POST_INSTALL_COMMAND": f'echo "PYTHONDONTWRITEBYTECODE=${{PYTHONDONTWRITEBYTECODE:-}}" > "{post_env_log}"',
+                    "INSTALL_COMMAND": (
+                        "pip install --no-cache-dir -q "
+                        "-i https://mirror.example.test/pypi/simple/ "
+                        "--trusted-host mirror.example.test "
+                        "--timeout 120 --retries 5 -r requirements.txt"
+                    ),
+                    "PRE_DEPLOY_SCRIPT": "",
+                },
+            )
+            self.assertEqual(res1.returncode, 0, res1.stdout + res1.stderr)
+            log_text = uv_log.read_text(encoding="utf-8")
+            self.assertIn("uv venv --python", log_text)
+            self.assertNotIn("uv venv --seed", log_text)
+            self.assertIn("--compile-bytecode", log_text)
+            self.assertIn("--index-url https://mirror.example.test/pypi/simple/", log_text)
+            self.assertIn("--allow-insecure-host mirror.example.test", log_text)
+            self.assertIn("-r requirements.txt", log_text)
+            self.assertEqual(post_env_log.read_text(encoding="utf-8").strip(), "PYTHONDONTWRITEBYTECODE=1")
+
+            # Custom non-translatable install_command should seed pip into uv venv.
+            rel2 = app_dir / "releases" / "rel-custom"
+            rel2.mkdir(parents=True)
+            (rel2 / "requirements.txt").write_text("uvicorn==0.30.0\n", encoding="utf-8")
+            uv_log.write_text("", encoding="utf-8")
+            res2 = subprocess.run(
+                ["bash", "-s"],
+                input=venv_block,
+                text=True,
+                capture_output=True,
+                env={
+                    **env_base,
+                    "APP_DIR": str(app_dir),
+                    "RELEASE_ID": "rel-custom",
+                    "PREVIOUS_RELEASE": "",
+                    "SHARED_LINKS": "",
+                    "ENV_FILE_PATH": "",
+                    "PYTHON_BIN": sys.executable,
+                    "VENV_COMMAND": "",
+                    "VENV_STRATEGY": "shared-hashed",
+                    "VENV_HASH_FILES": "requirements.txt",
+                    "VENV_USE_UV": "true",
+                    "VENV_CACHE_DIR": "",
+                    "VENV_POST_INSTALL_COMMAND": "",
+                    "INSTALL_COMMAND": "echo custom-step && echo done",
+                    "PRE_DEPLOY_SCRIPT": "",
+                },
+            )
+            self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr)
+            self.assertIn("uv venv --seed --python", uv_log.read_text(encoding="utf-8"))
+
     def test_all_v2_remote_blocks_pass_bash_syntax_check(self) -> None:
         for filename in V2_WORKFLOW_FILES:
             text = (WORKFLOWS / filename).read_text(encoding="utf-8")

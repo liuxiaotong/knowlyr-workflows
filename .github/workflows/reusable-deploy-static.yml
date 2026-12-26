@@ -771,10 +771,11 @@ jobs:
           HAS_WEBROOT="$(ssh "${SSH_OPTS[@]}" "root@${SSH_HOST_VALUE}" \
             "rm -rf $q_staging && mkdir -p $q_staging && if [ -d $q_webroot ]; then echo yes; else echo no; fi")"
 
-          ARGS=(rsync -avz --delete)
+          ARGS=(rsync -avzc --no-times --no-owner --no-group --delete)
           if [ "$HAS_WEBROOT" = "yes" ]; then
-            # Static webroot files are immutable web assets; hardlinking unchanged files
-            # against live webroot avoids re-transferring unchanged assets across the WAN.
+            # Static webroot files are immutable web assets; compare by checksum and
+            # ignore mtime/owner/group so --link-dest genuinely hardlinks unchanged
+            # files even when ephemeral CI runners produce fresh mtimes.
             ARGS+=(--link-dest="$WEBROOT")
           fi
           IFS=',' read -ra ITEMS <<< "$RSYNC_EXCLUDES_VALUE"
