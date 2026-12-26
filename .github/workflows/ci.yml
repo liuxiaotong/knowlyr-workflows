@@ -14,18 +14,52 @@ jobs:
   workflow-lint:
     name: actionlint
     runs-on: ubuntu-latest
+    env:
+      ACTIONLINT_VERSION: "1.7.7"
     steps:
       - name: Checkout
         uses: actions/checkout@v5
 
-      - name: Set up Go
-        uses: actions/setup-go@v6
+      - name: Cache actionlint binary
+        id: actionlint_cache
+        uses: actions/cache@v5
         with:
-          go-version: "1.22"
-          cache: false
+          path: ~/.local/share/actionlint/${{ env.ACTIONLINT_VERSION }}
+          key: actionlint-${{ env.ACTIONLINT_VERSION }}-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Install prebuilt actionlint
+        if: steps.actionlint_cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          case "$(uname -m)" in
+            x86_64)
+              arch="amd64"
+              expected_sha="023070a287cd8cccd71515fedc843f1985bf96c436b7effaecce67290e7e0757"
+              ;;
+            aarch64|arm64)
+              arch="arm64"
+              expected_sha="401942f9c24ed71e4fe71b76c7d638f66d8633575c4016efd2977ce7c28317d0"
+              ;;
+            *)
+              echo "Unsupported architecture for actionlint: $(uname -m)" >&2
+              exit 1
+              ;;
+          esac
+          archive="${RUNNER_TEMP}/actionlint_${ACTIONLINT_VERSION}_linux_${arch}.tar.gz"
+          curl -fsSL --retry 3 -o "$archive" \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_${arch}.tar.gz"
+          echo "${expected_sha}  ${archive}" | sha256sum --check --strict
+          install_dir="${HOME}/.local/share/actionlint/${ACTIONLINT_VERSION}"
+          mkdir -p "$install_dir"
+          tar -xzf "$archive" -C "$install_dir" actionlint
+          chmod 0755 "${install_dir}/actionlint"
 
       - name: Run actionlint
-        run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.7 -shellcheck=
+        run: |
+          set -euo pipefail
+          bin="${HOME}/.local/share/actionlint/${ACTIONLINT_VERSION}/actionlint"
+          "$bin" -version
+          "$bin" -shellcheck=
 
   receipt-script-check:
     name: python-compile

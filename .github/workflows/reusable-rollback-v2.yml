@@ -367,6 +367,20 @@ jobs:
             echo "::error::SSH_KNOWN_HOSTS does not contain any valid host key entries"
             exit 1
           fi
+          cat > ~/.ssh/config <<'SSHCFG'
+          Host *
+            ControlMaster auto
+            ControlPath ~/.ssh/cm-%C
+            ControlPersist 300s
+            ServerAliveInterval 30
+            ServerAliveCountMax 10
+          SSHCFG
+          chmod 600 ~/.ssh/config
+          ssh -i ~/.ssh/key.pem -p "$SSH_PORT_VALUE" \
+            -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts \
+            -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 \
+            -o ControlMaster=auto -o ControlPath=~/.ssh/cm-%C -o ControlPersist=300s \
+            -MNf "${DEPLOY_USER_VALUE}@${SSH_HOST_VALUE}" </dev/null >/dev/null 2>&1 || true
 
       - name: Resolve current and target release
         id: resolve
@@ -1113,13 +1127,8 @@ jobs:
           fi
 
           if { [ "$REMOTE_FEISHU" = "true" ] || [ "$REMOTE_DM" = "true" ]; } && [ -f ~/.ssh/key.pem ] && [ -f ~/.ssh/known_hosts ]; then
-            SSH_OPTS=(-i ~/.ssh/key.pem -p "$SSH_PORT_VALUE" -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15)
-            SCP_OPTS=(-i ~/.ssh/key.pem -P "$SSH_PORT_VALUE" -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15)
+            SSH_OPTS=(-i ~/.ssh/key.pem -p "$SSH_PORT_VALUE" -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 -o ControlMaster=auto -o ControlPath=~/.ssh/cm-%C -o ControlPersist=300s)
             SSH_TARGET="${DEPLOY_USER_VALUE}@${SSH_HOST_VALUE}"
-            REMOTE_DIR="/tmp/deploy-notify-${GITHUB_RUN_ID:-manual}"
-            ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "rm -rf '$REMOTE_DIR' && mkdir -p '$REMOTE_DIR/out'" || exit 0
-            scp "${SCP_OPTS[@]}" "$NOTIFY_SCRIPT" "$SSH_TARGET:$REMOTE_DIR/notify_report.py" >/dev/null 2>&1 || exit 0
-            scp "${SCP_OPTS[@]}" artifacts/deploy-report.json "$SSH_TARGET:$REMOTE_DIR/deploy-report.json" >/dev/null 2>&1 || exit 0
 
             printf -v q_feishu '%q' "$REMOTE_FEISHU"
             printf -v q_dm '%q' "$REMOTE_DM"
@@ -1134,11 +1143,66 @@ jobs:
             remote_env="$remote_env FEISHU_CONFIG_PATH=$q_feishu_config FEISHU_BOT_ID=$q_feishu_bot"
             remote_env="$remote_env DM_ENV_PATH=$q_dm_env DM_NOTIFY_URL=$q_dm_url"
             remote_env="$remote_env DM_NOTIFY_SENDER_ID=$q_dm_sender DM_NOTIFY_RECIPIENT_ID=$q_dm_recipient"
-            ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "$remote_env python3 '$REMOTE_DIR/notify_report.py' --report-json '$REMOTE_DIR/deploy-report.json' --output-dir '$REMOTE_DIR/out'" || true
-            scp "${SCP_OPTS[@]}" "$SSH_TARGET:$REMOTE_DIR/out/*.json" artifacts/ >/dev/null 2>&1 || true
-            ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "rm -rf '$REMOTE_DIR'" >/dev/null 2>&1 || true
+
+            NOTIFY_STAGE="$(mktemp -d "${RUNNER_TEMP}/notify-stage.XXXXXX")"
+            NOTIFY_OUT_JSON="${RUNNER_TEMP}/notify-out-${GITHUB_RUN_ID:-manual}.json"
+            cp "$NOTIFY_SCRIPT" "$NOTIFY_STAGE/notify_report.py"
+            cp artifacts/deploy-report.json "$NOTIFY_STAGE/deploy-report.json"
+            cat > "$NOTIFY_STAGE/run_notify.sh" <<'NOTIFY_SH'
+          set -euo pipefail
+          work_dir="$1"
+          mkdir -p "${work_dir}/out"
+          python3 "${work_dir}/notify_report.py" \
+            --report-json "${work_dir}/deploy-report.json" \
+            --output-dir "${work_dir}/out" >&2 || true
+          python3 - "${work_dir}/out" <<'PY'
+          import json
+          import pathlib
+          import sys
+
+          out_dir = pathlib.Path(sys.argv[1])
+          payload = {
+              p.name: p.read_text(encoding="utf-8")
+              for p in sorted(out_dir.glob("*.json"))
+              if p.is_file()
+          }
+          print(json.dumps(payload, ensure_ascii=False))
+          PY
+          NOTIFY_SH
+
+            tar -czf - -C "$NOTIFY_STAGE" run_notify.sh notify_report.py deploy-report.json \
+              | ssh "${SSH_OPTS[@]}" "$SSH_TARGET" \
+                "$remote_env bash -c 'set -euo pipefail; d=\$(umask 077 && mktemp -d); trap \"rm -rf \\\"\$d\\\"\" EXIT; tar -xzf - -C \"\$d\"; bash \"\$d/run_notify.sh\" \"\$d\"'" \
+              > "$NOTIFY_OUT_JSON" || true
+
+            if [ -s "$NOTIFY_OUT_JSON" ]; then
+              python3 - "$NOTIFY_OUT_JSON" <<'PY' || true
+          import json
+          import pathlib
+          import sys
+
+          data = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+          if isinstance(data, dict):
+              out_dir = pathlib.Path("artifacts")
+              out_dir.mkdir(parents=True, exist_ok=True)
+              for name, content in data.items():
+                  if "/" in name or "\\" in name or name in ("", ".", "..") or not name.endswith(".json"):
+                      continue
+                  (out_dir / name).write_text(str(content), encoding="utf-8")
+          PY
+            fi
+            rm -rf "$NOTIFY_STAGE" "$NOTIFY_OUT_JSON" || true
           fi
           exit 0
+
+      - name: Close SSH ControlMaster
+        if: always()
+        env:
+          SSH_HOST_VALUE: ${{ secrets.SSH_HOST }}
+          DEPLOY_USER_VALUE: ${{ inputs.deploy_user }}
+          SSH_PORT_VALUE: ${{ inputs.ssh_port }}
+        run: |
+          ssh -O exit -p "$SSH_PORT_VALUE" -o ControlPath=~/.ssh/cm-%C "${DEPLOY_USER_VALUE}@${SSH_HOST_VALUE}" 2>/dev/null || true
 
       - name: Upload rollback receipt
         if: always()
