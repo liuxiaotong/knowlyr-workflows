@@ -669,10 +669,11 @@ jobs:
           set -euo pipefail
           echo "DEPLOY_PHASE=sync_release" >> "$GITHUB_ENV"
           SSH_CMD="ssh -i ~/.ssh/key.pem -p ${SSH_PORT_VALUE} -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 -o ControlMaster=auto -o ControlPath=~/.ssh/cm-%C -o ControlPersist=300s"
-          RSYNC_ARGS=(rsync -az --delete --exclude='.next/cache/')
+          RSYNC_ARGS=(rsync -azc --no-times --no-owner --no-group --delete --exclude='.next/cache/')
           if [ "$RSYNC_LINK_DEST_VALUE" = "true" ] && [ -n "${DEPLOY_PREVIOUS_RELEASE:-}" ]; then
             # Standalone build artifacts (node_modules, static assets, server bundles) are read-only;
-            # .next/cache is excluded and shared_links (.env) are symlinked separately.
+            # compare by checksum and ignore mtime/owner/group so --link-dest genuinely hardlinks
+            # unchanged files even when ephemeral CI runners produce fresh mtimes.
             RSYNC_ARGS+=(--link-dest="${APP_DIR_VALUE}/releases/${DEPLOY_PREVIOUS_RELEASE}")
           fi
           RSYNC_ARGS+=(-e "$SSH_CMD" "${BUNDLE_DIR}/" "${DEPLOY_USER_VALUE}@${SSH_HOST_VALUE}:${APP_DIR_VALUE}/releases/${DEPLOY_RELEASE_ID}/")

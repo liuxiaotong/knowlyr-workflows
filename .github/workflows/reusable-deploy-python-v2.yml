@@ -511,10 +511,11 @@ jobs:
         run: |
           set -euo pipefail
           echo "DEPLOY_PHASE=sync_release" >> "$GITHUB_ENV"
-          ARGS=(rsync -az --delete)
+          ARGS=(rsync -azc --no-times --no-owner --no-group --delete)
           if [ "$RSYNC_LINK_DEST_VALUE" = "true" ] && [ -n "${DEPLOY_PREVIOUS_RELEASE:-}" ]; then
-            # Mutable runtime state lives in shared/ (symlinked after rsync) and .venv/__pycache__ are excluded,
-            # so unchanged read-only release files can safely be hardlinked from the previous release.
+            # Mutable runtime state lives in shared/ (symlinked after rsync) and .venv/__pycache__ are excluded;
+            # compare by checksum and ignore mtime/owner/group so --link-dest genuinely hardlinks unchanged
+            # files even when ephemeral CI runners produce fresh mtimes.
             ARGS+=(--link-dest="${APP_DIR_VALUE}/releases/${DEPLOY_PREVIOUS_RELEASE}")
           fi
           IFS=',' read -ra ITEMS <<< "$RSYNC_EXCLUDES_VALUE"
@@ -713,11 +714,98 @@ jobs:
                     USE_UV="1"
                   fi
 
+                  UV_PIP_ARGS=()
+                  UV_TRANSLATED="0"
+                  if [ "$USE_UV" = "1" ] && [ -n "$INSTALL_COMMAND" ]; then
+                    if UV_PARSED_OUT="$("$PYTHON_BIN" - "$INSTALL_COMMAND" <<'PY'
+          import shlex
+          import sys
+
+          cmd = sys.argv[1].strip()
+          if not cmd or any(tok in cmd for tok in ("&&", "||", ";", "|", "`", "$(", "\n")):
+              sys.exit(1)
+          try:
+              parts = shlex.split(cmd)
+          except ValueError:
+              sys.exit(1)
+          if len(parts) < 3 or parts[0] != "pip" or parts[1] != "install":
+              sys.exit(1)
+
+          out = []
+          has_req = False
+          i = 2
+          while i < len(parts):
+              tok = parts[i]
+              if tok in ("-q", "--quiet"):
+                  out.append("-q")
+                  i += 1
+              elif tok == "--no-cache-dir":
+                  i += 1
+              elif tok in ("-r", "--requirement", "-c", "--constraint"):
+                  if i + 1 >= len(parts):
+                      sys.exit(1)
+                  if tok in ("-r", "--requirement"):
+                      has_req = True
+                  out.extend([tok, parts[i + 1]])
+                  i += 2
+              elif tok in ("-i", "--index-url"):
+                  if i + 1 >= len(parts):
+                      sys.exit(1)
+                  out.extend(["--index-url", parts[i + 1]])
+                  i += 2
+              elif tok.startswith("--index-url="):
+                  out.extend(["--index-url", tok.split("=", 1)[1]])
+                  i += 1
+              elif tok == "--extra-index-url":
+                  if i + 1 >= len(parts):
+                      sys.exit(1)
+                  out.extend(["--extra-index-url", parts[i + 1]])
+                  i += 2
+              elif tok.startswith("--extra-index-url="):
+                  out.extend(["--extra-index-url", tok.split("=", 1)[1]])
+                  i += 1
+              elif tok == "--trusted-host":
+                  if i + 1 >= len(parts):
+                      sys.exit(1)
+                  out.extend(["--allow-insecure-host", parts[i + 1]])
+                  i += 2
+              elif tok.startswith("--trusted-host="):
+                  out.extend(["--allow-insecure-host", tok.split("=", 1)[1]])
+                  i += 1
+              elif tok in ("--timeout", "--retries"):
+                  if i + 1 >= len(parts):
+                      sys.exit(1)
+                  i += 2
+              elif tok.startswith("--timeout=") or tok.startswith("--retries="):
+                  i += 1
+              else:
+                  sys.exit(1)
+
+          if not has_req:
+              sys.exit(1)
+          for item in out:
+              print(item)
+          PY
+                    )"; then
+                      while IFS= read -r uv_arg; do
+                        [ -n "$uv_arg" ] && UV_PIP_ARGS+=("$uv_arg")
+                      done <<< "$UV_PARSED_OUT"
+                      if [ "${#UV_PIP_ARGS[@]}" -gt 0 ]; then
+                        UV_TRANSLATED="1"
+                      fi
+                    fi
+                  fi
+
                   if [ -n "$VENV_COMMAND" ]; then
                     export TARGET_VENV
                     bash -euo pipefail -c "$VENV_COMMAND"
                   elif [ "$USE_UV" = "1" ]; then
-                    uv venv --python "$PYTHON_BIN" "$TARGET_VENV"
+                    if [ "$UV_TRANSLATED" = "1" ] || [ -z "$INSTALL_COMMAND" ] || [[ "$INSTALL_COMMAND" == *"uv "* ]]; then
+                      uv venv --python "$PYTHON_BIN" "$TARGET_VENV"
+                    else
+                      # Non-translated custom install_command may invoke pip; seed pip into the uv venv.
+                      uv venv --seed --python "$PYTHON_BIN" "$TARGET_VENV"
+                    fi
                   else
                     "$PYTHON_BIN" -m venv "$TARGET_VENV"
                   fi
@@ -731,12 +819,17 @@ jobs:
                   # shellcheck disable=SC1091
                   source "${TARGET_VENV}/bin/activate"
                   if [ -n "$INSTALL_COMMAND" ]; then
-                    if [ "$USE_UV" = "1" ] && [[ "$INSTALL_COMMAND" =~ ^pip[[:space:]]+install[[:space:]]+(--no-cache-dir[[:space:]]+)?-r[[:space:]]+([A-Za-z0-9._/-]+)$ ]]; then
-                      REQ_FILE="${BASH_REMATCH[2]}"
-                      uv pip install --python "${TARGET_VENV}/bin/python" --link-mode=hardlink -r "$REQ_FILE"
+                    if [ "$USE_UV" = "1" ] && [ "$UV_TRANSLATED" = "1" ]; then
+                      uv pip install --python "${TARGET_VENV}/bin/python" --link-mode=hardlink --compile-bytecode "${UV_PIP_ARGS[@]}"
                     else
                       bash -euo pipefail -c "$INSTALL_COMMAND"
                     fi
+                  fi
+
+                  # Pre-compile bytecode before locking the shared venv read-only so runtime
+                  # processes (or root hooks) do not write stale/root-owned __pycache__ files.
+                  if [ -x "${TARGET_VENV}/bin/python" ] && [ -d "${TARGET_VENV}/lib" ]; then
+                    "${TARGET_VENV}/bin/python" -m compileall -q "${TARGET_VENV}/lib" 2>/dev/null || true
                   fi
 
                   printf 'hash=%s\nrelease=%s\ncreated_at=%s\n' \
@@ -779,6 +872,7 @@ jobs:
               fi
               # shellcheck disable=SC1091
               source "${RELEASE_DIR}/.venv/bin/activate"
+              export PYTHONDONTWRITEBYTECODE=1
             else
               if [ -n "$VENV_COMMAND" ]; then
                 bash -euo pipefail -c "$VENV_COMMAND"
@@ -952,6 +1046,9 @@ jobs:
 
             if [ -n "$BACKUP_COMMAND" ]; then
               export APP_DIR RELEASE_DIR RELEASE_ID PREVIOUS_RELEASE BACKUP_DIR="$TARGET_BACKUP_DIR"
+              if [ -L "${RELEASE_DIR}/.venv" ]; then
+                export PYTHONDONTWRITEBYTECODE=1
+              fi
               cd "$RELEASE_DIR"
               bash -euo pipefail -c "$BACKUP_COMMAND"
               SUMMARY_PARTS+=("自定义预备份钩子已完成")
@@ -989,6 +1086,9 @@ jobs:
             cd "$RELEASE_DIR"
             # shellcheck disable=SC1091
             source .venv/bin/activate
+            if [ -L "${RELEASE_DIR}/.venv" ]; then
+              export PYTHONDONTWRITEBYTECODE=1
+            fi
             RESOLVED_ENV="$ENV_FILE_PATH"
             if [ -z "$RESOLVED_ENV" ]; then
               if [ -f "${APP_DIR}/shared/.env" ]; then
@@ -1196,6 +1296,9 @@ jobs:
               "APP_DIR=$q_app RELEASE_ID=$q_rel HEALTH_CHECK_COMMAND=$q_cmd bash -s" <<'REMOTE' 2>&1
               set -euo pipefail
               export APP_DIR RELEASE_ID RELEASE_DIR="${APP_DIR}/releases/${RELEASE_ID}"
+              if [ -L "${APP_DIR}/current/.venv" ]; then
+                export PYTHONDONTWRITEBYTECODE=1
+              fi
               cd "${APP_DIR}/current"
               bash -euo pipefail -c "$HEALTH_CHECK_COMMAND"
           REMOTE
@@ -1463,6 +1566,9 @@ jobs:
             (
               set -euo pipefail
               export APP_DIR RELEASE_ID RELEASE_DIR="${APP_DIR}/releases/${RELEASE_ID}"
+              if [ -L "${APP_DIR}/current/.venv" ]; then
+                export PYTHONDONTWRITEBYTECODE=1
+              fi
               cd "${APP_DIR}/current"
               bash -euo pipefail -c "$POST_DEPLOY_SCRIPT"
             )
