@@ -297,7 +297,7 @@ def llm_release_note(context: str, subject: str) -> str:
     if not base_url:
         print("LLM release note skipped: RELEASE_NOTE_LLM_BASE_URL is empty or invalid")
         return ""
-    model = os.getenv("RELEASE_NOTE_LLM_MODEL", "gpt-5.5").strip() or "gpt-5.5"
+    model = os.getenv("RELEASE_NOTE_LLM_MODEL", "gpt-6.3-astra").strip() or "gpt-6.3-astra"
     payload = {
         "model": model,
         "messages": [

@@ -477,7 +477,7 @@ jobs:
           DEPLOY_STATUS: ${{ job.status }}
           RELEASE_NOTE_LLM_API_KEY: ${{ secrets.RELEASE_NOTE_LLM_API_KEY }}
           RELEASE_NOTE_LLM_BASE_URL: ${{ vars.RELEASE_NOTE_LLM_BASE_URL || 'https://sentinel.knowlyr.com/v1' }}
-          RELEASE_NOTE_LLM_MODEL: ${{ vars.RELEASE_NOTE_LLM_MODEL || 'gpt-5.5' }}
+          RELEASE_NOTE_LLM_MODEL: ${{ vars.RELEASE_NOTE_LLM_MODEL || 'gpt-6.3-astra' }}
         run: |
           STATUS="$DEPLOY_STATUS"
           if [ "$STATUS" != "success" ]; then
